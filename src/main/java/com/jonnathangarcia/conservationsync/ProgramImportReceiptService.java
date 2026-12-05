@@ -22,19 +22,26 @@ public class ProgramImportReceiptService {
     }
 
     @Transactional
-    public ImportReceipt importAndRecord(List<ProgramCsvRow> rows) {
+    public ImportReceipt importAndRecord(List<ProgramCsvRow> rows, UUID retryOf) {
+        if (retryOf != null) {
+            var prior = findById(retryOf).orElseThrow(RetryReceiptNotFoundException::new);
+            if (prior.result().rejected() == 0) {
+                throw new RetryReceiptHasNoRejectionsException();
+            }
+        }
+
         // V4's deferred foreign key lets quarantine rows reference the receipt inserted below.
         // Receipt, quarantine and canonical record writes all commit or roll back together.
         UUID receiptId = UUID.randomUUID();
         var result = importService.importCsvRows(rows, receiptId);
         return jdbcTemplate.queryForObject("""
-                INSERT INTO import_receipt (id, received, created, updated, unchanged, rejected)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO import_receipt (id, received, created, updated, unchanged, rejected, retry_of_receipt_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 RETURNING id, completed_at, received, created, updated, unchanged, rejected
                 """,
                 this::mapReceipt,
                 receiptId, result.received(), result.created(), result.updated(),
-                result.unchanged(), result.rejected());
+                result.unchanged(), result.rejected(), retryOf);
     }
 
     @Transactional(readOnly = true)
@@ -75,6 +82,33 @@ public class ProgramImportReceiptService {
         });
     }
 
+    @Transactional(readOnly = true)
+    public Optional<RetryHistory> retries(UUID id, int offset) {
+        return jdbcTemplate.query("""
+                SELECT r.id, p.id AS prior_id, p.completed_at, p.received, p.created,
+                       p.updated, p.unchanged, p.rejected
+                FROM import_receipt r LEFT JOIN import_receipt p ON p.id = r.retry_of_receipt_id
+                WHERE r.id = ?
+                """, (row, number) -> new ReceiptRetrySource(
+                row.getObject("prior_id", UUID.class) == null ? null : mapReceiptFields(row, "prior_id")), id)
+                .stream().findFirst().map(source -> {
+                    var followUps = jdbcTemplate.query("""
+                            SELECT id, completed_at, received, created, updated, unchanged, rejected
+                            FROM import_receipt WHERE retry_of_receipt_id = ?
+                            ORDER BY completed_at DESC, id DESC LIMIT 21 OFFSET ?
+                            """, this::mapReceipt, id, offset);
+                    return new RetryHistory(source.prior(), followUps.stream().limit(20).toList(), followUps.size() > 20);
+                });
+    }
+
+    private record ReceiptRetrySource(ImportReceipt prior) { }
+
+    public record RetryHistory(ImportReceipt retryOf, List<ImportReceipt> retries, boolean hasMore) { }
+
+    static class RetryReceiptNotFoundException extends RuntimeException { }
+
+    static class RetryReceiptHasNoRejectionsException extends RuntimeException { }
+
     public record RejectedRow(long rowNumber, String field, String reason) { }
 
     public record RejectionPage(List<RejectedRow> rows, boolean hasMore) { }
@@ -82,8 +116,12 @@ public class ProgramImportReceiptService {
     public record HistoryPage(List<ImportReceipt> receipts, boolean hasMore) { }
 
     private ImportReceipt mapReceipt(ResultSet row, int rowNumber) throws SQLException {
+        return mapReceiptFields(row, "id");
+    }
+
+    private ImportReceipt mapReceiptFields(ResultSet row, String idColumn) throws SQLException {
         return new ImportReceipt(
-                row.getObject("id", UUID.class),
+                row.getObject(idColumn, UUID.class),
                 row.getObject("completed_at", OffsetDateTime.class),
                 new ImportResult(row.getInt("received"), row.getInt("created"),
                         row.getInt("updated"), row.getInt("unchanged"), row.getInt("rejected")));

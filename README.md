@@ -38,7 +38,7 @@ Open `http://127.0.0.1:8080/`, choose **Sign in**, and use `demo` plus your temp
 - Repeat upload: received 2, created 0, updated 0, unchanged 1, rejected 1.
 - The rejected row is quarantined. Each completed upload creates a separate receipt; one canonical record remains.
 - Open **Rejected rows** on the receipt: the bad timestamp is on CSV row 3. Refresh and use **View receipt** under **Completed history** to reopen its details.
-- Make a copy of the sample, change the bad timestamp on row 3 to `2026-08-05T14:00:00Z`, and upload the copy. Expect 1 created, 1 unchanged, 0 rejected. The original receipt still explains its original rejection.
+- Make a copy of the sample and change the bad timestamp on row 3 to `2026-08-05T14:00:00Z`. On the receipt with the rejected row, choose **Upload corrected CSV**, then select and upload the copy. Expect 1 created, 1 unchanged, 0 rejected. Use **View prior receipt** to return to the rejection; **Correction history** on that receipt opens the corrected upload.
 - History has 20 receipts per page, newest first. **Sign out** invalidates the session.
 
 The existing launcher starts disposable PostgreSQL 17 Alpine, supplies its connection through Testcontainers, and applies Flyway migrations. Keep its terminal open. Data survives browser refresh but disappears when that disposable database is removed. No external datasource or real data should be used for this demo.
@@ -105,13 +105,15 @@ The lookup and paged history require the demo role, but receipts have no per-use
 
 ## Review rejected rows
 
-For new imports, the receipt shows a logical CSV row number (the header is record 1, and a quoted multiline record counts once), the field that failed, and how to correct it. Edit the original CSV or a copy and upload it normally. No in-app edit, automatic retry, or explicit link between the original and corrected receipts is created. The existing source-ID and timestamp rules still apply.
+For new imports, the receipt shows a logical CSV row number (the header is record 1, and a quoted multiline record counts once), the field that failed, and how to correct it. Edit the original CSV or a copy and upload it normally. Choose **Upload corrected CSV** on a receipt with rejected rows to link the follow-up explicitly. A normal upload is never linked automatically. A linked upload does not prove that any specific old rejection was fixed (for example, someone could omit that row). Prior receipts remain unchanged; no in-app row edit or automatic retry is performed. The existing source-ID and timestamp rules still apply.
 
 `GET /api/imports/{id}/rejections?afterRow=0` requires the same demo role as the receipt. It returns at most 20 entries sorted by row number, and a `hasMore` flag. Send the last returned `rowNumber` as `afterRow` for the next page. An unknown receipt returns 404. Older receipts are preserved, but their quarantine rows cannot reliably be linked retroactively; they show the original rejection count without row details. The endpoint returns only row number, field name, and fixed correction guidance, not uploaded values, source identifiers, or filenames.
 
+The multipart upload accepts an optional `retryOf` field containing the UUID of an existing completed receipt with at least one rejection. Invalid UUID or a receipt without rejections returns 400; an unknown UUID returns 404. Validation failures write no receipt or retry link. The upload response and existing receipt/history shapes are unchanged. `GET /api/imports/{id}/retries?offset=0` returns a nullable `retryOf` receipt summary, direct follow-up `retries` (20 per page, newest first), and `hasMore`. The existing demo role protects both operations. Multiple follow-ups can link to one receipt, and a follow-up with rejections can itself be retried. Versions before V5 have no inferred links.
+
 ## Inspect and clean up the demo
 
-`V1__create_program_record_table.sql` creates `program_record` with a unique `source_id`; `V2__create_program_record_quarantine_table.sql` stores rejected raw values, rejection reasons, and quarantine timestamps. `V3__create_import_receipt_table.sql` adds UUID receipt identity, completion time and the five counters with consistency constraints. V4 adds the receipt-to-quarantine link and CSV record metadata for future uploads. All migrations live under `src/main/resources/db/migration/`.
+`V1__create_program_record_table.sql` creates `program_record` with a unique `source_id`; `V2__create_program_record_quarantine_table.sql` stores rejected raw values, rejection reasons, and quarantine timestamps. `V3__create_import_receipt_table.sql` adds UUID receipt identity, completion time and the five counters with consistency constraints. V4 adds the receipt-to-quarantine link and CSV record metadata. V5 adds the optional receipt-to-receipt retry link. All migrations live under `src/main/resources/db/migration/`.
 
 For the Compose demo, inspect its disposable database with `docker compose exec db psql -U meadowline -d meadowline`. For the Testcontainers demo, find the PostgreSQL container started for this run from the startup log. Verify its ID against `docker ps` and use only that disposable container, never an unrelated database:
 

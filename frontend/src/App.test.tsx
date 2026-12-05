@@ -40,6 +40,7 @@ test('uploads with CSRF, shows quarantine counters, and reloads history', async 
     if (url === '/api/imports')
       return json(result, 201, { Location: '/api/imports/fixture-receipt' });
     if (url === '/api/imports/fixture-receipt') return json(receipt);
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
     if (url.endsWith('/rejections?afterRow=0'))
       return json({
         rows: [{ rowNumber: 3, field: 'source_updated_at', reason: 'Enter a date and time with an offset.' }],
@@ -72,6 +73,7 @@ test('uploads with CSRF, shows quarantine counters, and reloads history', async 
   const post = fetchMock.mock.calls.find(([url]) => url === '/api/imports');
   expect(post?.[1].headers).toEqual({ 'X-CSRF-TOKEN': 'test-token' });
   expect(post?.[1].body).toBeInstanceOf(FormData);
+  expect(post?.[1].body.has('retryOf')).toBe(false);
 });
 test('header error is shown without claiming upload success and retry stays available', async () => {
   vi.stubGlobal(
@@ -162,6 +164,7 @@ test('expired session during refresh clears private history and offers sign in',
 test('reopens rejection details from history and pages by the last CSV row', async () => {
   const fetchMock = vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
     if (url.endsWith('offset=0')) return json({ receipts: [receipt], hasMore: false });
     if (url.endsWith('/fixture-receipt')) return json(receipt);
     if (url.endsWith('afterRow=0'))
@@ -185,6 +188,7 @@ test('reopens rejection details from history and pages by the last CSV row', asy
 test('an earlier receipt with rejections does not claim there were no rejected rows', async () => {
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
     if (url.endsWith('offset=0')) return json({ receipts: [receipt], hasMore: false });
     if (url.endsWith('/fixture-receipt')) return json(receipt);
     return json({ rows: [], hasMore: false });
@@ -193,4 +197,44 @@ test('an earlier receipt with rejections does not claim there were no rejected r
   await userEvent.click(await screen.findByRole('button', { name: 'View receipt' }));
   expect(await screen.findByText(/details weren’t captured/)).toBeInTheDocument();
   expect(screen.queryByText('No rows were rejected.')).not.toBeInTheDocument();
+});
+
+test('uploads a corrected file against the selected receipt and navigates both directions', async () => {
+  const corrected = {
+    ...receipt,
+    id: 'corrected-receipt',
+    result: { ...result, unchanged: 1, rejected: 0 },
+  };
+  let sent = false;
+  const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'token' });
+    if (url === '/api/imports?offset=0') return json({ receipts: [receipt], hasMore: false });
+    if (url === '/api/imports/fixture-receipt') return json(receipt);
+    if (url === '/api/imports/corrected-receipt') return json(corrected);
+    if (url.endsWith('/rejections?afterRow=0'))
+      return json({ rows: [{ rowNumber: 3, field: 'source_updated_at', reason: 'Enter a date.' }], hasMore: false });
+    if (url.endsWith('/fixture-receipt/retries?offset=0'))
+      return json({ retryOf: null, retries: sent ? [corrected] : [], hasMore: false });
+    if (url.endsWith('/corrected-receipt/retries?offset=0'))
+      return json({ retryOf: receipt, retries: [], hasMore: false });
+    if (url === '/api/imports') {
+      sent = true;
+      return json(corrected.result, 201, { Location: '/api/imports/corrected-receipt' });
+    }
+    throw new Error(url);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: 'View receipt' }));
+  await user.click(await screen.findByRole('button', { name: 'Upload corrected CSV' }));
+  await user.upload(screen.getByLabelText('CSV file'), new File(['corrected'], 'corrected.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Upload CSV' }));
+  const original = await screen.findByRole('button', { name: 'View prior receipt' });
+  const post = fetchMock.mock.calls.find(([url]) => url === '/api/imports');
+  expect(post?.[1].body.get('retryOf')).toBe(receipt.id);
+  await user.click(original);
+  await user.click(await screen.findByRole('button', { name: 'View follow-up receipt 1' }));
+  expect(await screen.findByText('No rows were rejected.')).toBeInTheDocument();
 });
