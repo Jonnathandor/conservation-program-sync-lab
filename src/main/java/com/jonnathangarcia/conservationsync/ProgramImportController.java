@@ -33,14 +33,17 @@ public class ProgramImportController {
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<ImportResult> importPrograms(
-            @RequestPart("file") MultipartFile file
+            @RequestPart("file") MultipartFile file,
+            @RequestParam(name = "retryOf", required = false) String retryOf
     ) throws IOException {
 
-        var rows = csvParser.parse(file.getInputStream());
-
-        var receipt = receiptService.importAndRecord(rows);
-        return ResponseEntity.created(URI.create("/api/imports/" + receipt.id()))
-                .body(receipt.result());
+        UUID retryReceiptId = retryOf == null ? null : parseRetryId(retryOf);
+        try (var input = file.getInputStream()) {
+            var rows = csvParser.parse(input);
+            var receipt = receiptService.importAndRecord(rows, retryReceiptId);
+            return ResponseEntity.created(URI.create("/api/imports/" + receipt.id()))
+                    .body(receipt.result());
+        }
     }
 
     @GetMapping
@@ -68,6 +71,45 @@ public class ProgramImportController {
         var page = receiptService.rejections(id, afterRow);
         return page.isPresent() ? ResponseEntity.ok(page.get()) : receiptNotFound();
     }
+
+    @GetMapping("/{id}/retries")
+    public ResponseEntity<?> retries(@PathVariable UUID id, @RequestParam(defaultValue = "0") int offset) {
+        if (offset < 0) {
+            return ResponseEntity.badRequest().body(new ImportError("INVALID_OFFSET", "Offset must be nonnegative."));
+        }
+        var page = receiptService.retries(id, offset);
+        return page.isPresent() ? ResponseEntity.ok(page.get()) : receiptNotFound();
+    }
+
+    private UUID parseRetryId(String value) {
+        try {
+            UUID id = UUID.fromString(value);
+            if (id.toString().equalsIgnoreCase(value)) {
+                return id;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Return the same error for all noncanonical UUID strings.
+        }
+        throw new InvalidRetryReceiptException();
+    }
+
+    @ExceptionHandler(InvalidRetryReceiptException.class)
+    public ResponseEntity<ImportError> invalidRetryReceipt() {
+        return ResponseEntity.badRequest().body(new ImportError("INVALID_RETRY_RECEIPT", "retryOf must be a receipt UUID."));
+    }
+
+    @ExceptionHandler(ProgramImportReceiptService.RetryReceiptNotFoundException.class)
+    public ResponseEntity<ImportError> retryReceiptNotFound() {
+        return receiptNotFound();
+    }
+
+    @ExceptionHandler(ProgramImportReceiptService.RetryReceiptHasNoRejectionsException.class)
+    public ResponseEntity<ImportError> retryReceiptHasNoRejections() {
+        return ResponseEntity.badRequest().body(
+                new ImportError("RETRY_RECEIPT_HAS_NO_REJECTIONS", "Select a receipt with rejected rows to retry."));
+    }
+
+    private static class InvalidRetryReceiptException extends RuntimeException { }
 
     private ResponseEntity<ImportError> receiptNotFound() {
         return ResponseEntity.status(404).body(

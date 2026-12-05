@@ -162,3 +162,16 @@ footer {
 .rejections nav {
   margin-top: 12px;
 }
+
+.retry-history {
+  margin-top: 24px;
+}
+.retry-target {
+  border-left: 4px solid #245f49;
+  background: #eef4ed;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+}
+.retry-target p {
+  margin-top: 4px;
+}

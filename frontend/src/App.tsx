@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 
 type Result = {
   received: number;
@@ -9,6 +9,7 @@ type Result = {
 };
 type Receipt = { id: string; completedAt: string; result: Result };
 type History = { receipts: Receipt[]; hasMore: boolean };
+type RetryHistory = { retryOf: Receipt | null; retries: Receipt[]; hasMore: boolean };
 type RejectedRow = { rowNumber: number; field: string; reason: string };
 type RejectionPage = { rows: RejectedRow[]; hasMore: boolean };
 class SignedOut extends Error {}
@@ -49,6 +50,11 @@ export function App() {
   const [user, setUser] = useState<string | null>(null);
   const [starting, setStarting] = useState(true);
   const [file, setFile] = useState<File | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [retryTarget, setRetryTarget] = useState<Receipt | null>(null);
+  const [retryHistory, setRetryHistory] = useState<RetryHistory | null>(null);
+  const [retryOffset, setRetryOffset] = useState(0);
+  const [retryHistoryError, setRetryHistoryError] = useState(false);
   const [history, setHistory] = useState<History>({
     receipts: [],
     hasMore: false,
@@ -61,9 +67,17 @@ export function App() {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState('');
 
+  function resetUpload(target: Receipt | null) {
+    setFile(null);
+    setRetryTarget(target);
+    if (fileInput.current) fileInput.current.value = '';
+  }
+
   function failure(error: unknown) {
     if (error instanceof SignedOut) {
       setUser(null);
+      resetUpload(null);
+      setRetryHistory(null);
       setReceipt(null);
       setRejections(null);
       setHistory({ receipts: [], hasMore: false });
@@ -104,6 +118,7 @@ export function App() {
     setBusy(true);
     setError('');
     setReceipt(null);
+    setRetryHistory(null);
     setRejections(null);
     setRejectionCursor(0);
     try {
@@ -112,6 +127,7 @@ export function App() {
       );
       const body = new FormData();
       body.append('file', file);
+      if (retryTarget) body.append('retryOf', retryTarget.id);
       // Do not set Content-Type: the browser supplies the multipart boundary.
       const response = await fetch('/api/imports', {
         method: 'POST',
@@ -131,19 +147,15 @@ export function App() {
           data?.message || 'Upload failed. Refresh the page and try again.',
         );
       }
+      // An accepted POST should not leave the file or retry target armed.
+      resetUpload(null);
       const location = response.headers.get('Location');
       if (!location?.startsWith('/api/imports/'))
         throw new Error(
           'Upload completed but its receipt link is missing. Refresh history.',
         );
       const completed = await api<Receipt>(location);
-      setReceipt(completed);
-      try {
-        if (completed.result.rejected > 0) await readRejections(completed.id, 0);
-      } catch (error) {
-        if (error instanceof SignedOut) throw error;
-        failure(error);
-      }
+      await showReceipt(completed);
       await loadHistory(0);
     } catch (error) {
       failure(error);
@@ -165,9 +177,10 @@ export function App() {
       });
       if (!response.ok) throw new Error('Sign out failed. Please try again.');
       setUser(null);
+      resetUpload(null);
+      setRetryHistory(null);
       setReceipt(null);
       setRejections(null);
-      setFile(null);
       setHistory({ receipts: [], hasMore: false });
     } catch (error) {
       failure(error);
@@ -191,21 +204,58 @@ export function App() {
       setBusy(false);
     }
   }
-  async function viewReceipt(id: string) {
-    setError('');
+  async function loadRetryHistory(id: string, pageOffset: number) {
+    setRetryHistoryError(false);
+    try {
+      const data = await api<RetryHistory>(`/api/imports/${id}/retries?offset=${pageOffset}`);
+      setRetryHistory(data);
+      setRetryOffset(pageOffset);
+    } catch (error) {
+      if (error instanceof SignedOut) throw error;
+      setRetryHistoryError(true);
+    }
+  }
+
+  async function changeRetryPage(id: string, pageOffset: number) {
     setBusy(true);
     try {
-      const selected = await api<Receipt>(`/api/imports/${id}`);
-      setReceipt(selected);
-      setRejections(null);
-      setRejectionCursor(0);
-      if (selected.result.rejected > 0) await readRejections(id, 0);
+      await loadRetryHistory(id, pageOffset);
     } catch (error) {
       failure(error);
     } finally {
       setBusy(false);
     }
   }
+
+  async function showReceipt(selected: Receipt) {
+    setReceipt(selected);
+    setRejections(null);
+    setRejectionCursor(0);
+    setRetryHistory(null);
+    setRetryOffset(0);
+    setRetryHistoryError(false);
+    try {
+      if (selected.result.rejected > 0) await readRejections(selected.id, 0);
+    } catch (error) {
+      if (error instanceof SignedOut) throw error;
+      failure(error);
+    }
+    await loadRetryHistory(selected.id, 0);
+  }
+
+  async function viewReceipt(id: string) {
+    setError('');
+    setBusy(true);
+    try {
+      await showReceipt(await api<Receipt>(`/api/imports/${id}`));
+    } catch (error) {
+      failure(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const priorReceipt = retryHistory?.retryOf;
 
   return (
     <main>
@@ -249,10 +299,20 @@ export function App() {
               All five required columns, in any order: source_id, region_code,
               status, area_hectares, source_updated_at.
             </p>
+            {retryTarget && (
+              <div className="retry-target">
+                <p>Retrying receipt <span className="id">{retryTarget.id}</span>.</p>
+                <p>Choose the corrected CSV. This links the uploads but does not mark individual rows resolved.</p>
+                <button type="button" disabled={busy} onClick={() => resetUpload(null)}>
+                  Cancel retry
+                </button>
+              </div>
+            )}
             <form onSubmit={upload}>
               <label htmlFor="csv">CSV file</label>
               <input
                 id="csv"
+                ref={fileInput}
                 type="file"
                 accept=".csv,text/csv"
                 disabled={busy}
@@ -275,6 +335,67 @@ export function App() {
                   ? 'Some rows were rejected and quarantined; the other rows were processed.'
                   : 'No rows were rejected.'}
               </p>
+              {receipt.result.rejected > 0 && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setError('');
+                    resetUpload(receipt);
+                    fileInput.current?.focus();
+                  }}
+                >
+                  Upload corrected CSV
+                </button>
+              )}
+              <div className="retry-history">
+                <h3>Correction history</h3>
+                {retryHistoryError && (
+                  <div>
+                    <p role="alert">Couldn’t load correction history.</p>
+                    <button disabled={busy} onClick={() => void changeRetryPage(receipt.id, retryOffset)}>
+                      Reload correction history
+                    </button>
+                  </div>
+                )}
+                {priorReceipt && (
+                  <p>
+                    Follow-up to <span className="id">{priorReceipt.id}</span>.{' '}
+                    <button disabled={busy} onClick={() => void viewReceipt(priorReceipt.id)}>
+                      View prior receipt
+                    </button>
+                  </p>
+                )}
+                {retryHistory && (retryHistory.retries.length === 0 ? (
+                  <p>No follow-up uploads on this page.</p>
+                ) : (
+                  <>
+                    <p>Follow-up uploads are linked here. The link does not verify that each original rejection was fixed.</p>
+                    <ul>
+                      {retryHistory.retries.map((retry, index) => (
+                        <li key={retry.id}>
+                          <div>
+                            <time>{new Date(retry.completedAt).toLocaleString()}</time>
+                            <p>{retry.result.received} received · {retry.result.rejected} rejected</p>
+                            <span className="id">{retry.id}</span>
+                          </div>
+                          <button disabled={busy} onClick={() => void viewReceipt(retry.id)}>
+                            View follow-up receipt {retryOffset + index + 1}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                ))}
+                {retryHistory && (retryOffset > 0 || retryHistory.hasMore) && (
+                  <nav aria-label="Follow-up receipt pages">
+                    <button disabled={busy || retryOffset === 0}
+                      onClick={() => void changeRetryPage(receipt.id, retryOffset - 20)}>Previous follow-ups</button>
+                    <button disabled={busy || !retryHistory.hasMore}
+                      onClick={() => void changeRetryPage(receipt.id, retryOffset + 20)}>Next follow-ups</button>
+                  </nav>
+                )}
+              </div>
               {receipt.result.rejected > 0 && (
                 <div className="rejections">
                   <h3>Rejected rows</h3>

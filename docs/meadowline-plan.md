@@ -55,7 +55,7 @@ These semantics are implemented. With no existing custom error convention, this 
 
 ## Rejected-row review slice
 
-New completed CSV receipts show their own rejected rows, failed fields, and correction guidance. The reviewer corrects the source file and resubmits it through the existing upload flow. Older receipts still show their counts without row details; the app does not infer a historical link. This is the first record-and-exception review slice, not the full milestone: canonical record browsing, explicit correction lineage between imports, manager reporting, and production access policy remain out of scope.
+New completed CSV receipts show their own rejected rows, failed fields, and correction guidance. The reviewer corrects the source file and resubmits it through the existing upload flow. Older receipts still show their counts without row details; the app does not infer a historical link. The correction-history follow-up adds an explicit link from a completed retry to the selected prior receipt; users can navigate both ways. Linking records the user's intent to retry, not proof that a particular rejected row was fixed. Canonical record browsing, per-row resolution, manager reporting, and production access policy remain out of scope.
 
 ## Contract decisions still required
 
