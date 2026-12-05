@@ -4,6 +4,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.UUID;
 
+import java.util.stream.IntStream;
+import java.util.stream.Collectors;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -19,6 +22,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.anonymous;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -144,6 +149,88 @@ class ProgramImportReceiptAcceptanceTest {
         assertThat(jdbcTemplate.queryForObject("""
                 SELECT COUNT(*) FROM program_record_quarantine WHERE source_id = 'SYN-RECEIPT-ROLLBACK-BAD'
                 """, Long.class)).isZero();
+    }
+
+    @Test
+    void rejectionDetailsBelongToTheSelectedReceiptAndCorrectedUploadPreservesHistory() throws Exception {
+        String csv = HEADERS + """
+                SYN-REVIEW-OK,MB,ACTIVE,25.00,2026-08-05T14:00:00Z
+                SYN-REVIEW-STATUS,MB,secret-marker,10.00,2026-08-05T14:00:00Z
+                SYN-REVIEW-AREA,MB,ACTIVE,bad-number,2026-08-05T14:00:00Z
+                SYN-REVIEW-TIME,MB,ACTIVE,15.00,bad-date
+                """;
+        var original = uploadLocation(csv);
+        var corrected = uploadLocation(csv.replace("secret-marker", "ACTIVE")
+                .replace("bad-number", "10.00").replace("bad-date", "2026-08-05T14:00:00Z"));
+
+        mockMvc.perform(get(original + "/rejections").with(anonymous()))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get(original + "/rejections").with(user("other").roles("OTHER")))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get(original + "/rejections"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hasMore").value(false))
+                .andExpect(jsonPath("$.rows.length()").value(3))
+                .andExpect(jsonPath("$.rows[0].length()").value(3))
+                .andExpect(jsonPath("$.rows[0].rowNumber").value(3))
+                .andExpect(jsonPath("$.rows[0].field").value("status"))
+                .andExpect(jsonPath("$.rows[0].reason").value("Use PLANNED, ACTIVE, or COMPLETED."))
+                .andExpect(jsonPath("$.rows[1].rowNumber").value(4))
+                .andExpect(jsonPath("$.rows[1].field").value("area_hectares"))
+                .andExpect(jsonPath("$.rows[2].rowNumber").value(5))
+                .andExpect(jsonPath("$.rows[2].field").value("source_updated_at"));
+
+        mockMvc.perform(get(corrected))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.created").value(3))
+                .andExpect(jsonPath("$.result.unchanged").value(1))
+                .andExpect(jsonPath("$.result.rejected").value(0));
+        mockMvc.perform(get(corrected + "/rejections"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rows").isEmpty());
+    }
+
+    @Test
+    void rejectionListingIsBoundedAndHandlesLegacyAndUnknownReceipts() throws Exception {
+        String csv = HEADERS + IntStream.rangeClosed(1, 21)
+                .mapToObj(i -> "SYN-REVIEW-PAGE-" + i + ",MB,ACTIVE,15,bad-date\n")
+                .collect(Collectors.joining());
+        var location = uploadLocation(csv);
+        mockMvc.perform(get(location + "/rejections"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rows.length()").value(20))
+                .andExpect(jsonPath("$.rows[0].rowNumber").value(2))
+                .andExpect(jsonPath("$.rows[19].rowNumber").value(21))
+                .andExpect(jsonPath("$.hasMore").value(true));
+        mockMvc.perform(get(location + "/rejections").param("afterRow", "21"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rows.length()").value(1))
+                .andExpect(jsonPath("$.rows[0].rowNumber").value(22))
+                .andExpect(jsonPath("$.hasMore").value(false));
+        mockMvc.perform(get(location + "/rejections").param("afterRow", "-1"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(get("/api/imports/" + UUID.randomUUID() + "/rejections"))
+                .andExpect(status().isNotFound());
+
+        UUID olderReceipt = UUID.randomUUID();
+        jdbcTemplate.update("""
+                INSERT INTO import_receipt (id, received, created, updated, unchanged, rejected)
+                VALUES (?, 1, 0, 0, 0, 1)
+                """, olderReceipt);
+        try {
+            mockMvc.perform(get("/api/imports/" + olderReceipt + "/rejections"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.rows").isEmpty())
+                    .andExpect(jsonPath("$.hasMore").value(false));
+        } finally {
+            jdbcTemplate.update("DELETE FROM import_receipt WHERE id = ?", olderReceipt);
+        }
+    }
+
+    private String uploadLocation(String csv) throws Exception {
+        return mockMvc.perform(multipart("/api/imports").file(file(csv)).with(csrf()))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getHeader("Location");
     }
 
     private MockMultipartFile file(String csv) {

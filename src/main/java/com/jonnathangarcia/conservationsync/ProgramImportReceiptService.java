@@ -23,15 +23,17 @@ public class ProgramImportReceiptService {
 
     @Transactional
     public ImportReceipt importAndRecord(List<ProgramCsvRow> rows) {
-        // The existing import joins this transaction; receipt failure rolls it all back.
-        var result = importService.importCsvRows(rows);
+        // V4's deferred foreign key lets quarantine rows reference the receipt inserted below.
+        // Receipt, quarantine and canonical record writes all commit or roll back together.
+        UUID receiptId = UUID.randomUUID();
+        var result = importService.importCsvRows(rows, receiptId);
         return jdbcTemplate.queryForObject("""
                 INSERT INTO import_receipt (id, received, created, updated, unchanged, rejected)
                 VALUES (?, ?, ?, ?, ?, ?)
                 RETURNING id, completed_at, received, created, updated, unchanged, rejected
                 """,
                 this::mapReceipt,
-                UUID.randomUUID(), result.received(), result.created(), result.updated(),
+                receiptId, result.received(), result.created(), result.updated(),
                 result.unchanged(), result.rejected());
     }
 
@@ -51,6 +53,31 @@ public class ProgramImportReceiptService {
                 """, this::mapReceipt, offset);
         return new HistoryPage(receipts.stream().limit(20).toList(), receipts.size() > 20);
     }
+
+    @Transactional(readOnly = true)
+    public Optional<RejectionPage> rejections(UUID id, long afterRow) {
+        return findById(id).map(receipt -> {
+            var rows = jdbcTemplate.query("""
+                    SELECT csv_row_number, failed_field
+                    FROM program_record_quarantine
+                    WHERE receipt_id = ? AND csv_row_number > ?
+                    ORDER BY csv_row_number LIMIT 21
+                    """, (row, number) -> {
+                String field = row.getString("failed_field");
+                return new RejectedRow(row.getLong("csv_row_number"), field, switch (field) {
+                    case "status" -> "Use PLANNED, ACTIVE, or COMPLETED.";
+                    case "area_hectares" -> "Enter a decimal number, such as 15.00.";
+                    case "source_updated_at" -> "Enter a date and time with a time-zone offset, such as 2026-08-05T14:00:00Z.";
+                    default -> throw new IllegalStateException("Unknown rejection field");
+                });
+            }, id, afterRow);
+            return new RejectionPage(rows.stream().limit(20).toList(), rows.size() > 20);
+        });
+    }
+
+    public record RejectedRow(long rowNumber, String field, String reason) { }
+
+    public record RejectionPage(List<RejectedRow> rows, boolean hasMore) { }
 
     public record HistoryPage(List<ImportReceipt> receipts, boolean hasMore) { }
 

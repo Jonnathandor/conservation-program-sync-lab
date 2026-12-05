@@ -53,6 +53,10 @@ Milestone 1's bounded **CSV header validation** slice is implemented locally und
 
 These semantics are implemented. With no existing custom error convention, this slice uses JSON fields `code` and `message`, with code `INVALID_CSV_HEADERS` and a fixed message listing the expected names/rules (see `README.md`). Names stay case-sensitive and retain existing surrounding-whitespace trimming. Empty files fail the required-name check; valid header-only files keep the existing zero-counter success response. Broken CSV syntax outside this header check remains a separate limitation.
 
+## Rejected-row review slice
+
+New completed CSV receipts show their own rejected rows, failed fields, and correction guidance. The reviewer corrects the source file and resubmits it through the existing upload flow. Older receipts still show their counts without row details; the app does not infer a historical link. This is the first record-and-exception review slice, not the full milestone: canonical record browsing, explicit correction lineage between imports, manager reporting, and production access policy remain out of scope.
+
 ## Contract decisions still required
 
 Compatibility recommendation: retain `POST /api/imports`, existing counter names, and `PLANNED`/`ACTIVE`/`COMPLETED` unless an explicit contract decision authorizes change.

@@ -55,10 +55,23 @@ public class ProgramImportController {
     public ResponseEntity<?> findReceipt(@PathVariable UUID id) {
         var receipt = receiptService.findById(id);
         if (receipt.isEmpty()) {
-            return ResponseEntity.status(404).body(
-                    new ImportError("IMPORT_RECEIPT_NOT_FOUND", "No completed import receipt exists for this ID."));
+            return receiptNotFound();
         }
         return ResponseEntity.ok(receipt.get());
+    }
+
+    @GetMapping("/{id}/rejections")
+    public ResponseEntity<?> rejections(@PathVariable UUID id, @RequestParam(defaultValue = "0") long afterRow) {
+        if (afterRow < 0) {
+            return ResponseEntity.badRequest().body(new ImportError("INVALID_ROW_CURSOR", "Row cursor must be nonnegative."));
+        }
+        var page = receiptService.rejections(id, afterRow);
+        return page.isPresent() ? ResponseEntity.ok(page.get()) : receiptNotFound();
+    }
+
+    private ResponseEntity<ImportError> receiptNotFound() {
+        return ResponseEntity.status(404).body(
+                new ImportError("IMPORT_RECEIPT_NOT_FOUND", "No completed import receipt exists for this ID."));
     }
 
     @ExceptionHandler(InvalidCsvHeadersException.class)

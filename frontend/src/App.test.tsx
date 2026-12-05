@@ -40,6 +40,11 @@ test('uploads with CSRF, shows quarantine counters, and reloads history', async 
     if (url === '/api/imports')
       return json(result, 201, { Location: '/api/imports/fixture-receipt' });
     if (url === '/api/imports/fixture-receipt') return json(receipt);
+    if (url.endsWith('/rejections?afterRow=0'))
+      return json({
+        rows: [{ rowNumber: 3, field: 'source_updated_at', reason: 'Enter a date and time with an offset.' }],
+        hasMore: false,
+      });
     return json({ receipts: [receipt], hasMore: false });
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -60,6 +65,10 @@ test('uploads with CSRF, shows quarantine counters, and reloads history', async 
     await screen.findByRole('heading', { name: 'Completed import' }),
   ).toBeInTheDocument();
   expect(screen.getByText(/Some rows were rejected/)).toBeInTheDocument();
+  expect(await screen.findByRole('table', { name: 'Rejected CSV rows' })).toBeInTheDocument();
+  expect(screen.getByRole('cell', { name: '3' })).toBeInTheDocument();
+  expect(screen.getByRole('cell', { name: 'source_updated_at' })).toBeInTheDocument();
+  expect(screen.getByText(/upload it again/)).toBeInTheDocument();
   const post = fetchMock.mock.calls.find(([url]) => url === '/api/imports');
   expect(post?.[1].headers).toEqual({ 'X-CSRF-TOKEN': 'test-token' });
   expect(post?.[1].body).toBeInstanceOf(FormData);
@@ -148,4 +157,40 @@ test('expired session during refresh clears private history and offers sign in',
     await screen.findByRole('link', { name: 'Sign in' }),
   ).toBeInTheDocument();
   expect(screen.queryByText('fixture-receipt')).not.toBeInTheDocument();
+});
+
+test('reopens rejection details from history and pages by the last CSV row', async () => {
+  const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.endsWith('offset=0')) return json({ receipts: [receipt], hasMore: false });
+    if (url.endsWith('/fixture-receipt')) return json(receipt);
+    if (url.endsWith('afterRow=0'))
+      return json({ rows: [{ rowNumber: 7, field: 'status', reason: 'Use an allowed status.' }], hasMore: true });
+    if (url.endsWith('afterRow=7'))
+      return json({ rows: [{ rowNumber: 12, field: 'area_hectares', reason: 'Enter a decimal.' }], hasMore: false });
+    throw new Error(url);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: 'View receipt' }));
+  expect(await screen.findByRole('cell', { name: '7' })).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Next rejected rows' }));
+  expect(await screen.findByRole('cell', { name: '12' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Next rejected rows' })).toBeDisabled();
+  await user.click(screen.getByRole('button', { name: 'First page' }));
+  expect(await screen.findByRole('cell', { name: '7' })).toBeInTheDocument();
+});
+
+test('an earlier receipt with rejections does not claim there were no rejected rows', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.endsWith('offset=0')) return json({ receipts: [receipt], hasMore: false });
+    if (url.endsWith('/fixture-receipt')) return json(receipt);
+    return json({ rows: [], hasMore: false });
+  }));
+  render(<App />);
+  await userEvent.click(await screen.findByRole('button', { name: 'View receipt' }));
+  expect(await screen.findByText(/details weren’t captured/)).toBeInTheDocument();
+  expect(screen.queryByText('No rows were rejected.')).not.toBeInTheDocument();
 });

@@ -37,7 +37,9 @@ Open `http://127.0.0.1:8080/`, choose **Sign in**, and use `demo` plus your temp
 - First upload on fresh data: received 2, created 1, updated 0, unchanged 0, rejected 1.
 - Repeat upload: received 2, created 0, updated 0, unchanged 1, rejected 1.
 - The rejected row is quarantined. Each completed upload creates a separate receipt; one canonical record remains.
-- Refresh the browser, revisit **Completed history**, and use **View receipt** to read a prior result. History has 20 receipts per page, newest first. **Sign out** invalidates the session.
+- Open **Rejected rows** on the receipt: the bad timestamp is on CSV row 3. Refresh and use **View receipt** under **Completed history** to reopen its details.
+- Make a copy of the sample, change the bad timestamp on row 3 to `2026-08-05T14:00:00Z`, and upload the copy. Expect 1 created, 1 unchanged, 0 rejected. The original receipt still explains its original rejection.
+- History has 20 receipts per page, newest first. **Sign out** invalidates the session.
 
 The existing launcher starts disposable PostgreSQL 17 Alpine, supplies its connection through Testcontainers, and applies Flyway migrations. Keep its terminal open. Data survives browser refresh but disappears when that disposable database is removed. No external datasource or real data should be used for this demo.
 
@@ -101,9 +103,15 @@ The POST response remains HTTP 201 with exactly the existing five-counter JSON b
 
 The lookup and paged history require the demo role, but receipts have no per-user ownership. Use only the local shared synthetic demo; business role/ownership policy and production controls remain future decisions. The default Testcontainers demo is disposable: receipts disappear with its database, while the application itself persists them in PostgreSQL.
 
+## Review rejected rows
+
+For new imports, the receipt shows a logical CSV row number (the header is record 1, and a quoted multiline record counts once), the field that failed, and how to correct it. Edit the original CSV or a copy and upload it normally. No in-app edit, automatic retry, or explicit link between the original and corrected receipts is created. The existing source-ID and timestamp rules still apply.
+
+`GET /api/imports/{id}/rejections?afterRow=0` requires the same demo role as the receipt. It returns at most 20 entries sorted by row number, and a `hasMore` flag. Send the last returned `rowNumber` as `afterRow` for the next page. An unknown receipt returns 404. Older receipts are preserved, but their quarantine rows cannot reliably be linked retroactively; they show the original rejection count without row details. The endpoint returns only row number, field name, and fixed correction guidance, not uploaded values, source identifiers, or filenames.
+
 ## Inspect and clean up the demo
 
-`V1__create_program_record_table.sql` creates `program_record` with a unique `source_id`; `V2__create_program_record_quarantine_table.sql` stores rejected raw values, rejection reasons, and quarantine timestamps. `V3__create_import_receipt_table.sql` adds UUID receipt identity, completion time and the five counters with consistency constraints. All three live under `src/main/resources/db/migration/`.
+`V1__create_program_record_table.sql` creates `program_record` with a unique `source_id`; `V2__create_program_record_quarantine_table.sql` stores rejected raw values, rejection reasons, and quarantine timestamps. `V3__create_import_receipt_table.sql` adds UUID receipt identity, completion time and the five counters with consistency constraints. V4 adds the receipt-to-quarantine link and CSV record metadata for future uploads. All migrations live under `src/main/resources/db/migration/`.
 
 For the Compose demo, inspect its disposable database with `docker compose exec db psql -U meadowline -d meadowline`. For the Testcontainers demo, find the PostgreSQL container started for this run from the startup log. Verify its ID against `docker ps` and use only that disposable container, never an unrelated database:
 
@@ -120,7 +128,7 @@ SELECT source_id, source_updated_at, rejection_reason
 FROM program_record_quarantine WHERE source_id = 'SYN-DEMO-BAD-TIME-001';
 ```
 
-After two uploads, expect one canonical row, two quarantine rows and two receipts on fresh demo data. Inspect receipts with `SELECT * FROM import_receipt ORDER BY completed_at;`. Exit psql with `\q`. For the Testcontainers launcher, stop the demo with Ctrl-C in its startup terminal; Testcontainers/Ryuk normally removes its disposable containers. If an interrupted run leaves a container behind, verify the exact ID belongs to this demo before removing that container only. Do not prune containers or volumes globally. Restart with a fresh disposable instance to reset the demonstration; no persistent database cleanup is needed.
+After the first two uploads (before the corrected upload), expect one canonical row, two quarantine rows and two receipts on fresh demo data. Inspect receipts with `SELECT * FROM import_receipt ORDER BY completed_at;`. Exit psql with `\q`. For the Testcontainers launcher, stop the demo with Ctrl-C in its startup terminal; Testcontainers/Ryuk normally removes its disposable containers. If an interrupted run leaves a container behind, verify the exact ID belongs to this demo before removing that container only. Do not prune containers or volumes globally. Restart with a fresh disposable instance to reset the demonstration; no persistent database cleanup is needed.
 
 ## Tests and boundaries
 
