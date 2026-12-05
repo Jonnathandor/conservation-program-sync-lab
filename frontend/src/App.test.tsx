@@ -178,6 +178,13 @@ test('reopens rejection details from history and pages by the last CSV row', asy
   const user = userEvent.setup();
   await user.click(await screen.findByRole('button', { name: 'View receipt' }));
   expect(await screen.findByRole('cell', { name: '7' })).toBeInTheDocument();
+  const heading = screen.getByRole('heading', { name: 'Completed import' });
+  await waitFor(() => expect(heading).toHaveFocus());
+
+  // Reopening the same receipt must move focus back to its heading too.
+  await user.click(screen.getByRole('button', { name: 'View receipt' }));
+  await waitFor(() => expect(heading).toHaveFocus());
+
   await user.click(screen.getByRole('button', { name: 'Next rejected rows' }));
   expect(await screen.findByRole('cell', { name: '12' })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Next rejected rows' })).toBeDisabled();
@@ -237,4 +244,65 @@ test('uploads a corrected file against the selected receipt and navigates both d
   await user.click(original);
   await user.click(await screen.findByRole('button', { name: 'View follow-up receipt 1' }));
   expect(await screen.findByText('No rows were rejected.')).toBeInTheDocument();
+});
+
+test('browses accepted records and searches for an exact source ID', async () => {
+  const record = {
+    sourceId: 'SYN-DEMO-VALID-001',
+    regionCode: 'MB',
+    status: 'ACTIVE',
+    areaHectares: 40,
+    sourceUpdatedAt: '2026-08-05T14:00:00Z',
+  };
+  const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports?')) return json({ receipts: [], hasMore: false });
+    if (url === '/api/records?offset=0') return json({ records: [record], hasMore: false });
+    if (url === '/api/records?offset=0&sourceId=SYN-DEMO-BAD-TIME-001')
+      return json({ records: [], hasMore: false });
+    throw new Error(url);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: 'Accepted Records' }));
+  expect(await screen.findByRole('cell', { name: record.sourceId })).toBeInTheDocument();
+  await user.type(screen.getByRole('searchbox', { name: 'Source ID' }), 'SYN-DEMO-BAD-TIME-001');
+  await user.click(screen.getByRole('button', { name: 'Search' }));
+  expect(await screen.findByText('No accepted record matches that source ID.')).toBeInTheDocument();
+  expect(screen.queryByRole('cell', { name: record.sourceId })).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Clear search' }));
+  expect(await screen.findByRole('cell', { name: record.sourceId })).toBeInTheDocument();
+});
+
+test('accepted record browsing continues to the next page and supports retry after an error', async () => {
+  const row = {
+    sourceId: 'SYN-FIRST', regionCode: 'MB', status: 'ACTIVE',
+    areaHectares: 12, sourceUpdatedAt: '2026-08-05T14:00:00Z',
+  };
+  let failOnce = true;
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports?')) return json({ receipts: [], hasMore: false });
+    if (url === '/api/records?offset=0') return json({ records: [row], hasMore: true });
+    if (url === '/api/records?offset=20') {
+      if (failOnce) {
+        failOnce = false;
+        return json({ message: 'Could not load page 2.' }, 503);
+      }
+      return json({ records: [{ ...row, sourceId: 'SYN-SECOND' }], hasMore: false });
+    }
+    throw new Error(url);
+  }));
+  render(<App />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: 'Accepted Records' }));
+  await user.click(await screen.findByRole('button', { name: 'Next records' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not load page 2.');
+  expect(screen.queryByRole('cell', { name: 'SYN-FIRST' })).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Retry loading records' }));
+  expect(await screen.findByRole('cell', { name: 'SYN-SECOND' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Next records' })).toBeDisabled();
+  await user.click(screen.getByRole('button', { name: 'Previous records' }));
+  expect(await screen.findByRole('cell', { name: 'SYN-FIRST' })).toBeInTheDocument();
 });
