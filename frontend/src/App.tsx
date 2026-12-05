@@ -9,6 +9,8 @@ type Result = {
 };
 type Receipt = { id: string; completedAt: string; result: Result };
 type History = { receipts: Receipt[]; hasMore: boolean };
+type RejectedRow = { rowNumber: number; field: string; reason: string };
+type RejectionPage = { rows: RejectedRow[]; hasMore: boolean };
 class SignedOut extends Error {}
 
 async function api<T>(url: string, options?: RequestInit): Promise<T> {
@@ -53,6 +55,8 @@ export function App() {
   });
   const [offset, setOffset] = useState(0);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [rejections, setRejections] = useState<RejectionPage | null>(null);
+  const [rejectionCursor, setRejectionCursor] = useState(0);
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState('');
@@ -61,6 +65,7 @@ export function App() {
     if (error instanceof SignedOut) {
       setUser(null);
       setReceipt(null);
+      setRejections(null);
       setHistory({ receipts: [], hasMore: false });
     }
     setError(
@@ -99,6 +104,8 @@ export function App() {
     setBusy(true);
     setError('');
     setReceipt(null);
+    setRejections(null);
+    setRejectionCursor(0);
     try {
       const csrf = await api<{ headerName: string; token: string }>(
         '/api/csrf',
@@ -129,7 +136,14 @@ export function App() {
         throw new Error(
           'Upload completed but its receipt link is missing. Refresh history.',
         );
-      setReceipt(await api<Receipt>(location));
+      const completed = await api<Receipt>(location);
+      setReceipt(completed);
+      try {
+        if (completed.result.rejected > 0) await readRejections(completed.id, 0);
+      } catch (error) {
+        if (error instanceof SignedOut) throw error;
+        failure(error);
+      }
       await loadHistory(0);
     } catch (error) {
       failure(error);
@@ -152,8 +166,25 @@ export function App() {
       if (!response.ok) throw new Error('Sign out failed. Please try again.');
       setUser(null);
       setReceipt(null);
+      setRejections(null);
       setFile(null);
       setHistory({ receipts: [], hasMore: false });
+    } catch (error) {
+      failure(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function readRejections(id: string, cursor: number) {
+    const page = await api<RejectionPage>(`/api/imports/${id}/rejections?afterRow=${cursor}`);
+    setRejections(page);
+    setRejectionCursor(cursor);
+  }
+  async function changeRejectionPage(id: string, cursor: number) {
+    setBusy(true);
+    setError('');
+    try {
+      await readRejections(id, cursor);
     } catch (error) {
       failure(error);
     } finally {
@@ -164,7 +195,11 @@ export function App() {
     setError('');
     setBusy(true);
     try {
-      setReceipt(await api<Receipt>(`/api/imports/${id}`));
+      const selected = await api<Receipt>(`/api/imports/${id}`);
+      setReceipt(selected);
+      setRejections(null);
+      setRejectionCursor(0);
+      if (selected.result.rejected > 0) await readRejections(id, 0);
     } catch (error) {
       failure(error);
     } finally {
@@ -240,6 +275,46 @@ export function App() {
                   ? 'Some rows were rejected and quarantined; the other rows were processed.'
                   : 'No rows were rejected.'}
               </p>
+              {receipt.result.rejected > 0 && (
+                <div className="rejections">
+                  <h3>Rejected rows</h3>
+                  {!rejections ? (
+                    <button disabled={busy} onClick={() => void changeRejectionPage(receipt.id, 0)}>
+                      {busy ? 'Loading rejected rows…' : 'Retry loading rejected rows'}
+                    </button>
+                  ) : rejections.rows.length === 0 && rejectionCursor === 0 ? (
+                    <p>Row-level details weren’t captured for this earlier import.</p>
+                  ) : (
+                    <>
+                      <p>
+                        Row numbers count CSV records, including the header as row 1.
+                        Fix the indicated fields in your source CSV and upload it again.
+                      </p>
+                      <table aria-label="Rejected CSV rows">
+                        <thead><tr><th scope="col">CSV row</th><th scope="col">Field</th><th scope="col">How to fix it</th></tr></thead>
+                        <tbody>
+                          {rejections.rows.map((row) => (
+                            <tr key={row.rowNumber}>
+                              <td>{row.rowNumber}</td><td>{row.field}</td><td>{row.reason}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {(rejectionCursor > 0 || rejections.hasMore) && (
+                        <nav aria-label="Rejected row pages">
+                          <button disabled={busy || rejectionCursor === 0}
+                            onClick={() => void changeRejectionPage(receipt.id, 0)}>First page</button>
+                          <button disabled={busy || !rejections.hasMore}
+                            onClick={() => {
+                              const last = rejections.rows[rejections.rows.length - 1];
+                              if (last) void changeRejectionPage(receipt.id, last.rowNumber);
+                            }}>Next rejected rows</button>
+                        </nav>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </section>
           )}
           <section>

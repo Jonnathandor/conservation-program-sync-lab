@@ -147,3 +147,18 @@ footer {
     padding: 20px;
   }
 }
+.rejections table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.rejections th,
+.rejections td {
+  border-bottom: 1px solid #dde4da;
+  padding: 8px;
+  vertical-align: top;
+}
+.rejections nav {
+  margin-top: 12px;
+}
