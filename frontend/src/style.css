@@ -175,3 +175,48 @@ footer {
 .retry-target p {
   margin-top: 4px;
 }
+
+.workspace-nav {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  margin-top: 18px;
+}
+.workspace-nav button[aria-pressed='true'] {
+  background: #18382f;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.records-search,
+.records-search-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+}
+.records-search input {
+  margin-bottom: 0;
+  font: inherit;
+  padding: 8px;
+}
+.records-table {
+  overflow-x: auto;
+  margin: 18px 0;
+}
+.records-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.records-table th,
+.records-table td {
+  border-bottom: 1px solid #dde4da;
+  padding: 8px;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.records-table time {
+  white-space: nowrap;
+}
+.records-table:focus-visible {
+  outline: 3px solid #d78b27;
+}
