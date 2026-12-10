@@ -111,6 +111,12 @@ For new imports, the receipt shows a logical CSV row number (the header is recor
 
 The multipart upload accepts an optional `retryOf` field containing the UUID of an existing completed receipt with at least one rejection. Invalid UUID or a receipt without rejections returns 400; an unknown UUID returns 404. Validation failures write no receipt or retry link. The upload response and existing receipt/history shapes are unchanged. `GET /api/imports/{id}/retries?offset=0` returns a nullable `retryOf` receipt summary, direct follow-up `retries` (20 per page, newest first), and `hasMore`. The existing demo role protects both operations. Multiple follow-ups can link to one receipt, and a follow-up with rejections can itself be retried. Versions before V5 have no inferred links.
 
+## Browse accepted records
+
+Open **Accepted Records** after signing in. It shows the current accepted values from PostgreSQL, not the state of the data at the time of a receipt. Search by exact, case-sensitive source ID, or clear the search to browse. On a fresh demo, upload the original sample and search for `SYN-DEMO-BAD-TIME-001`: it should be absent. Correct and re-upload that row, then search again: it should appear with its timestamp. Replaying the corrected file still shows one record.
+
+`GET /api/records?offset=0&sourceId=...` requires the same demo role as import history. It returns `records` (up to 20 rows ordered by source ID) and `hasMore`. The source ID filter is optional; an empty or whitespace-only value browses all accepted records. A nonblank value is matched exactly after trimming; no match returns an empty list. The API rejects negative offsets and source IDs over 100 characters. Results exclude quarantine, expose no internal database ID, and provide no edit or deletion operations. Browsing by offset is not a frozen snapshot if records change concurrently.
+
 ## Inspect and clean up the demo
 
 `V1__create_program_record_table.sql` creates `program_record` with a unique `source_id`; `V2__create_program_record_quarantine_table.sql` stores rejected raw values, rejection reasons, and quarantine timestamps. `V3__create_import_receipt_table.sql` adds UUID receipt identity, completion time and the five counters with consistency constraints. V4 adds the receipt-to-quarantine link and CSV record metadata. V5 adds the optional receipt-to-receipt retry link. All migrations live under `src/main/resources/db/migration/`.

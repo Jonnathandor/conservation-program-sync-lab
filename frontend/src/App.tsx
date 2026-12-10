@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { AcceptedRecords } from './AcceptedRecords';
+import { api, SignedOut } from './api';
 
 type Result = {
   received: number;
@@ -12,27 +14,6 @@ type History = { receipts: Receipt[]; hasMore: boolean };
 type RetryHistory = { retryOf: Receipt | null; retries: Receipt[]; hasMore: boolean };
 type RejectedRow = { rowNumber: number; field: string; reason: string };
 type RejectionPage = { rows: RejectedRow[]; hasMore: boolean };
-class SignedOut extends Error {}
-
-async function api<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, { credentials: 'same-origin', ...options });
-  if (response.status === 401)
-    throw new SignedOut('Your session ended. Please sign in again.');
-  if (!response.ok) {
-    if (response.status === 403)
-      throw new Error(
-        'Request denied. Refresh the page and sign in again if needed.',
-      );
-    const body = response.headers
-      .get('content-type')
-      ?.includes('application/json')
-      ? await response.json()
-      : null;
-    throw new Error(body?.message || 'The request failed. Please try again.');
-  }
-  return response.json();
-}
-
 function Counts({ result }: { result: Result }) {
   return (
     <dl className="counts">
@@ -49,6 +30,7 @@ function Counts({ result }: { result: Result }) {
 export function App() {
   const [user, setUser] = useState<string | null>(null);
   const [starting, setStarting] = useState(true);
+  const [view, setView] = useState<'imports' | 'records'>('imports');
   const [file, setFile] = useState<File | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [retryTarget, setRetryTarget] = useState<Receipt | null>(null);
@@ -61,21 +43,29 @@ export function App() {
   });
   const [offset, setOffset] = useState(0);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const receiptHeading = useRef<HTMLHeadingElement>(null);
+  const [receiptFocusRequest, setReceiptFocusRequest] = useState(0);
+  useEffect(() => {
+    if (receiptFocusRequest === 0) return;
+    receiptHeading.current?.focus({ preventScroll: true });
+    receiptHeading.current?.scrollIntoView?.({ block: 'start' });
+  }, [receiptFocusRequest]);
   const [rejections, setRejections] = useState<RejectionPage | null>(null);
   const [rejectionCursor, setRejectionCursor] = useState(0);
   const [busy, setBusy] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [error, setError] = useState('');
 
-  function resetUpload(target: Receipt | null) {
+  const resetUpload = useCallback((target: Receipt | null) => {
     setFile(null);
     setRetryTarget(target);
     if (fileInput.current) fileInput.current.value = '';
-  }
+  }, []);
 
-  function failure(error: unknown) {
+  const failure = useCallback((error: unknown) => {
     if (error instanceof SignedOut) {
       setUser(null);
+      setView('imports');
       resetUpload(null);
       setRetryHistory(null);
       setReceipt(null);
@@ -87,7 +77,7 @@ export function App() {
         ? error.message
         : 'Connection failed. Please try again.',
     );
-  }
+  }, [resetUpload]);
   async function loadHistory(nextOffset: number) {
     setLoadingHistory(true);
     try {
@@ -177,6 +167,7 @@ export function App() {
       });
       if (!response.ok) throw new Error('Sign out failed. Please try again.');
       setUser(null);
+      setView('imports');
       resetUpload(null);
       setRetryHistory(null);
       setReceipt(null);
@@ -248,6 +239,7 @@ export function App() {
     setBusy(true);
     try {
       await showReceipt(await api<Receipt>(`/api/imports/${id}`));
+      setReceiptFocusRequest((request) => request + 1);
     } catch (error) {
       failure(error);
     } finally {
@@ -293,6 +285,16 @@ export function App() {
               Sign out
             </button>
           </div>
+          <nav className="workspace-nav" aria-label="Meadowline views">
+            <button disabled={busy} aria-pressed={view === 'imports'} onClick={() => setView('imports')}>
+              Imports
+            </button>
+            <button disabled={busy} aria-pressed={view === 'records'} onClick={() => setView('records')}>
+              Accepted Records
+            </button>
+          </nav>
+          {view === 'records' && <AcceptedRecords onSignedOut={failure} />}
+          <div hidden={view !== 'imports'}>
           <section>
             <h2>Upload a CSV</h2>
             <p>
@@ -326,7 +328,7 @@ export function App() {
           </section>
           {receipt && (
             <section aria-label="Receipt detail">
-              <h2>Completed import</h2>
+              <h2 ref={receiptHeading} tabIndex={-1}>Completed import</h2>
               <p>{new Date(receipt.completedAt).toLocaleString()}</p>
               <p className="id">{receipt.id}</p>
               <Counts result={receipt.result} />
@@ -497,6 +499,7 @@ export function App() {
               </button>
             </nav>
           </section>
+          </div>
         </>
       )}
       <footer>
