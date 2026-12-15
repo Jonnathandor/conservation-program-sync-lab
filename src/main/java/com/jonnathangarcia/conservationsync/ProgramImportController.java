@@ -22,13 +22,16 @@ public class ProgramImportController {
 
     private final ProgramCsvParser csvParser;
     private final ProgramImportReceiptService receiptService;
+    private final ProgramImportFailedAttemptService failedAttemptService;
 
     public ProgramImportController(
             ProgramCsvParser csvParser,
-            ProgramImportReceiptService receiptService
+            ProgramImportReceiptService receiptService,
+            ProgramImportFailedAttemptService failedAttemptService
     ) {
         this.csvParser = csvParser;
         this.receiptService = receiptService;
+        this.failedAttemptService = failedAttemptService;
     }
 
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -52,6 +55,14 @@ public class ProgramImportController {
             return ResponseEntity.badRequest().body(new ImportError("INVALID_OFFSET", "Offset must be nonnegative."));
         }
         return ResponseEntity.ok(receiptService.history(offset));
+    }
+
+    @GetMapping("/failed-attempts")
+    public ResponseEntity<?> failedAttempts(@RequestParam(defaultValue = "0") int offset) {
+        if (offset < 0) {
+            return ResponseEntity.badRequest().body(new ImportError("INVALID_OFFSET", "Offset must be nonnegative."));
+        }
+        return ResponseEntity.ok(failedAttemptService.history(offset));
     }
 
     @GetMapping("/{id}")
@@ -118,6 +129,7 @@ public class ProgramImportController {
 
     @ExceptionHandler(InvalidCsvHeadersException.class)
     public ResponseEntity<ImportError> invalidHeaders(InvalidCsvHeadersException exception) {
+        failedAttemptService.recordInvalidHeaders();
         return ResponseEntity.badRequest().body(
                 new ImportError("INVALID_CSV_HEADERS", exception.getMessage()));
     }

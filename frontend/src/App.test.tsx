@@ -35,6 +35,7 @@ test('anonymous user sees a real server login link', async () => {
 test('uploads with CSRF, shows quarantine counters, and reloads history', async () => {
   const fetchMock = vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
     if (url === '/api/csrf')
       return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
     if (url === '/api/imports')
@@ -80,6 +81,7 @@ test('header error is shown without claiming upload success and retry stays avai
     'fetch',
     vi.fn().mockImplementation(async (url: string) => {
       if (url === '/api/session') return json({ username: 'demo' });
+      if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
       if (url === '/api/csrf')
         return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
       if (url === '/api/imports')
@@ -117,6 +119,7 @@ test('history failure is visible and a refresh retries', async () => {
     'fetch',
     vi.fn().mockImplementation(async (url: string) => {
       if (url === '/api/session') return json({ username: 'demo' });
+      if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
       if (reads++ === 0) throw new Error('Connection failed.');
       return json({ receipts: [], hasMore: false });
     }),
@@ -145,6 +148,7 @@ test('expired session during refresh clears private history and offers sign in',
     'fetch',
     vi.fn().mockImplementation(async (url: string) => {
       if (url === '/api/session') return json({ username: 'demo' });
+      if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
       return reads++ === 0
         ? json({ receipts: [receipt], hasMore: false })
         : json({}, 401);
@@ -165,6 +169,7 @@ test('reopens rejection details from history and pages by the last CSV row', asy
   const fetchMock = vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
     if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
     if (url.endsWith('offset=0')) return json({ receipts: [receipt], hasMore: false });
     if (url.endsWith('/fixture-receipt')) return json(receipt);
     if (url.endsWith('afterRow=0'))
@@ -195,6 +200,7 @@ test('reopens rejection details from history and pages by the last CSV row', asy
 test('an earlier receipt with rejections does not claim there were no rejected rows', async () => {
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
     if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
     if (url.endsWith('offset=0')) return json({ receipts: [receipt], hasMore: false });
     if (url.endsWith('/fixture-receipt')) return json(receipt);
@@ -215,6 +221,7 @@ test('uploads a corrected file against the selected receipt and navigates both d
   let sent = false;
   const fetchMock = vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
     if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'token' });
     if (url === '/api/imports?offset=0') return json({ receipts: [receipt], hasMore: false });
     if (url === '/api/imports/fixture-receipt') return json(receipt);
@@ -256,6 +263,7 @@ test('browses accepted records and searches for an exact source ID', async () =>
   };
   const fetchMock = vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
     if (url.startsWith('/api/imports?')) return json({ receipts: [], hasMore: false });
     if (url === '/api/records?offset=0') return json({ records: [record], hasMore: false });
     if (url === '/api/records?offset=0&sourceId=SYN-DEMO-BAD-TIME-001')
@@ -283,6 +291,7 @@ test('accepted record browsing continues to the next page and supports retry aft
   let failOnce = true;
   vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
     if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
     if (url.startsWith('/api/imports?')) return json({ receipts: [], hasMore: false });
     if (url === '/api/records?offset=0') return json({ records: [row], hasMore: true });
     if (url === '/api/records?offset=20') {
@@ -305,4 +314,34 @@ test('accepted record browsing continues to the next page and supports retry aft
   expect(screen.getByRole('button', { name: 'Next records' })).toBeDisabled();
   await user.click(screen.getByRole('button', { name: 'Previous records' }));
   expect(await screen.findByRole('cell', { name: 'SYN-FIRST' })).toBeInTheDocument();
+});
+test('shows failed attempts after remount', async () => {
+  const attempt = {
+    id: 'failed-fixture-id',
+    status: 'FAILED',
+    failedAt: '2026-10-30T04:00:00Z',
+    errorCode: 'INVALID_CSV_HEADERS',
+    guidance: 'Use the required CSV headers.',
+  };
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url === '/api/imports?offset=0') return json({ receipts: [], hasMore: false });
+    if (url === '/api/imports/failed-attempts?offset=0') return json({ attempts: [attempt], hasMore: false });
+    throw new Error(url);
+  }));
+  const first = render(<App />);
+  await screen.findByText(attempt.id);
+  let section = screen.getByRole('heading', { name: 'Failed attempts' }).closest('section');
+  expect(section).toHaveTextContent(attempt.id);
+  expect(section).toHaveTextContent(new Date(attempt.failedAt).toLocaleString());
+  expect(section).toHaveTextContent(attempt.errorCode);
+  expect(section).toHaveTextContent(attempt.guidance);
+  first.unmount();
+  render(<App />);
+  await screen.findByText(attempt.id);
+  section = screen.getByRole('heading', { name: 'Failed attempts' }).closest('section');
+  expect(section).toHaveTextContent(attempt.id);
+  expect(section).toHaveTextContent(new Date(attempt.failedAt).toLocaleString());
+  expect(section).toHaveTextContent(attempt.errorCode);
+  expect(section).toHaveTextContent(attempt.guidance);
 });

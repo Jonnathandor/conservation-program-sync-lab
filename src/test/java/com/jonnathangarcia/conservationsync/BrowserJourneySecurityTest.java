@@ -22,8 +22,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc
 @Import(TestcontainersConfiguration.class)
 class BrowserJourneySecurityTest {
-    @Autowired MockMvc mvc;
-    @Autowired JdbcTemplate jdbc;
+    @Autowired
+    MockMvc mvc;
+    @Autowired
+    JdbcTemplate jdbc;
 
     @Test
     void anonymousCannotReadHistoryOrReceiptsOrUpload() throws Exception {
@@ -31,6 +33,26 @@ class BrowserJourneySecurityTest {
         mvc.perform(get("/api/imports/" + UUID.randomUUID())).andExpect(status().isUnauthorized());
         mvc.perform(multipart("/api/imports").file(file()).with(csrf()))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void anonymousInvalidHeaderUploadDoesNotCreateFailedAttempt() throws Exception {
+        long before = jdbc.queryForObject("SELECT COUNT(*) FROM import_failed_attempt", Long.class);
+        var invalid = new MockMultipartFile("file", "synthetic-invalid.csv", "text/csv",
+                "wrong_header\nSYNTHETIC_ONLY".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        mvc.perform(multipart("/api/imports").file(invalid).with(csrf())).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/imports/failed-attempts")).andExpect(status().isUnauthorized());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_failed_attempt", Long.class)).isEqualTo(before);
+    }
+
+    @Test
+    void invalidHeaderUploadWithoutCsrfDoesNotCreateFailedAttempt() throws Exception {
+        long before = jdbc.queryForObject("SELECT COUNT(*) FROM import_failed_attempt", Long.class);
+        var invalid = new MockMultipartFile("file", "synthetic-invalid.csv", "text/csv",
+                "wrong_header\nSYNTHETIC_ONLY".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        mvc.perform(multipart("/api/imports").file(invalid).with(user("demo").roles("DEMO_USER")))
+                .andExpect(status().isForbidden());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_failed_attempt", Long.class)).isEqualTo(before);
     }
 
     @Test
@@ -73,7 +95,8 @@ class BrowserJourneySecurityTest {
         var ids = new ArrayList<UUID>();
         try {
             for (int i = 0; i < 25; i++) {
-                var id = UUID.randomUUID(); ids.add(id);
+                var id = UUID.randomUUID();
+                ids.add(id);
                 jdbc.update("""
                         INSERT INTO import_receipt (id, completed_at, received, created, updated, unchanged, rejected)
                         VALUES (?, ?, 0, 0, 0, 0, 0)
@@ -88,7 +111,8 @@ class BrowserJourneySecurityTest {
             mvc.perform(get("/api/imports?offset=-1").with(user("demo").roles("DEMO_USER")))
                     .andExpect(status().isBadRequest());
         } finally {
-            for (var id : ids) jdbc.update("DELETE FROM import_receipt WHERE id = ?", id);
+            for (var id : ids)
+                jdbc.update("DELETE FROM import_receipt WHERE id = ?", id);
         }
     }
 
@@ -111,7 +135,7 @@ class BrowserJourneySecurityTest {
                 csv.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
         var first = mvc.perform(multipart("/api/imports").file(upload)
-                        .session(session).header(header, token))
+                .session(session).header(header, token))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.created").value(1))
                 .andExpect(jsonPath("$.rejected").value(1))
@@ -120,7 +144,7 @@ class BrowserJourneySecurityTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.result.received").value(2));
         var second = mvc.perform(multipart("/api/imports").file(upload)
-                        .session(session).header(header, token))
+                .session(session).header(header, token))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.unchanged").value(1))
                 .andReturn().getResponse().getHeader("Location");
@@ -130,7 +154,7 @@ class BrowserJourneySecurityTest {
         var invalid = new MockMultipartFile("file", "invalid.csv", "text/csv",
                 "source_id,extra\nSYN-NOT-IMPORTED,value\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         mvc.perform(multipart("/api/imports").file(invalid)
-                        .session(session).header(header, token))
+                .session(session).header(header, token))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_CSV_HEADERS"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_receipt", Long.class))
@@ -138,11 +162,13 @@ class BrowserJourneySecurityTest {
         // A later request with the same session represents revisiting the page/API.
         mvc.perform(get("/api/imports").session(session))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.receipts[?(@.id == '" + first.substring(first.lastIndexOf('/') + 1) + "')]").isNotEmpty());
+                .andExpect(jsonPath("$.receipts[?(@.id == '" + first.substring(first.lastIndexOf('/') + 1) + "')]")
+                        .isNotEmpty());
     }
 
     private MockMultipartFile file() {
         return new MockMultipartFile("file", "empty.csv", "text/csv",
-                "source_id,region_code,status,area_hectares,source_updated_at\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                "source_id,region_code,status,area_hectares,source_updated_at\n"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 }
