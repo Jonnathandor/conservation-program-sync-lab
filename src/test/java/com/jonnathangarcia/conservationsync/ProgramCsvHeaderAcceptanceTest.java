@@ -55,11 +55,12 @@ class ProgramCsvHeaderAcceptanceTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("invalidFiles")
-    void invalidHeadersRejectWholeFileWithoutDatabaseWrites(String category, String csv)
+    void invalidHeadersRejectFileAndOnlyRecordFailedAttempt(String category, String csv)
             throws Exception {
         long canonicalBefore = count("program_record");
         long quarantineBefore = count("program_record_quarantine");
         long receiptsBefore = count("import_receipt");
+        long failedAttemptsBefore = count("import_failed_attempt");
 
         mockMvc.perform(multipart("/api/imports").file(file(csv)).with(csrf()))
                 .andExpect(status().isBadRequest())
@@ -71,10 +72,12 @@ class ProgramCsvHeaderAcceptanceTest {
         assertThat(count("program_record")).isEqualTo(canonicalBefore);
         assertThat(count("program_record_quarantine")).isEqualTo(quarantineBefore);
         assertThat(count("import_receipt")).isEqualTo(receiptsBefore);
+        assertThat(count("import_failed_attempt")).isEqualTo(failedAttemptsBefore + 1);
     }
 
     @Test
     void reorderedTrimmedHeadersStillMapValuesByName() throws Exception {
+        long failedBefore = count("import_failed_attempt");
         var csv = """
                 source_updated_at, status ,source_id,area_hectares,region_code
                 2026-08-05T14:00:00Z,ACTIVE,SYN-HEADER-REORDERED-001,42.50,MB
@@ -95,12 +98,14 @@ class ProgramCsvHeaderAcceptanceTest {
         assertThat(record).containsEntry("region_code", "MB").containsEntry("status", "ACTIVE");
         assertThat((java.math.BigDecimal) record.get("area_hectares"))
                 .isEqualByComparingTo("42.50");
+        assertThat(count("import_failed_attempt")).isEqualTo(failedBefore);
     }
 
     @Test
     void validHeaderOnlyFileKeepsExistingEmptyImportBehavior() throws Exception {
         long canonicalBefore = count("program_record");
         long quarantineBefore = count("program_record_quarantine");
+        long failedBefore = count("import_failed_attempt");
 
         mockMvc.perform(multipart("/api/imports").file(file(HEADERS + "\n")).with(csrf()))
                 .andExpect(status().isCreated())
@@ -112,6 +117,54 @@ class ProgramCsvHeaderAcceptanceTest {
 
         assertThat(count("program_record")).isEqualTo(canonicalBefore);
         assertThat(count("program_record_quarantine")).isEqualTo(quarantineBefore);
+        assertThat(count("import_failed_attempt")).isEqualTo(failedBefore);
+    }
+    @Test
+    void invalidHeaderUploadsCreateDistinctFailedHistoryEntries() throws Exception {
+        var historyRequest = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/imports/failed-attempts");
+        var beforeResult = mockMvc.perform(historyRequest).andExpect(status().isOk()).andReturn();
+        var before = beforeResult.getResponse().getContentAsString();
+        java.util.List<String> beforeIds = com.jayway.jsonpath.JsonPath.read(before, "$.attempts[*].id");
+
+        String filename = "synthetic-filename.csv";
+        String csv = "source_id,region_code,status,area_hectares\nSYN-PRIVATE-ROW,MB,ACTIVE,1.0\n";
+        var invalid = new MockMultipartFile("file", filename, "text/csv", csv.getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(multipart("/api/imports").file(invalid).with(csrf()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CSV_HEADERS"));
+        var afterFirst = mockMvc.perform(historyRequest).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        java.util.List<String> afterFirstIds = com.jayway.jsonpath.JsonPath.read(afterFirst, "$.attempts[*].id");
+        var firstNewIds = afterFirstIds.stream().filter(id -> !beforeIds.contains(id)).toList();
+        assertThat(firstNewIds).hasSize(1);
+
+        mockMvc.perform(multipart("/api/imports").file(invalid).with(csrf()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CSV_HEADERS"));
+
+        var after = mockMvc.perform(historyRequest)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.attempts[0].status").value("FAILED"))
+                .andExpect(jsonPath("$.attempts[0].failedAt").isNotEmpty())
+                .andExpect(jsonPath("$.attempts[0].errorCode").value("INVALID_CSV_HEADERS"))
+                .andExpect(jsonPath("$.attempts[0].guidance").isNotEmpty())
+                .andExpect(jsonPath("$.attempts[1].status").value("FAILED"))
+                .andExpect(jsonPath("$.attempts[1].failedAt").isNotEmpty())
+                .andExpect(jsonPath("$.attempts[1].errorCode").value("INVALID_CSV_HEADERS"))
+                .andExpect(jsonPath("$.attempts[1].guidance").isNotEmpty())
+                .andReturn().getResponse().getContentAsString();
+        java.util.List<String> afterIds = com.jayway.jsonpath.JsonPath.read(after, "$.attempts[*].id");
+        var secondNewIds = afterIds.stream().filter(id -> !afterFirstIds.contains(id)).toList();
+        assertThat(secondNewIds).hasSize(1);
+        String firstId = firstNewIds.get(0);
+        String secondId = secondNewIds.get(0);
+        assertThat(afterIds.subList(0, 2)).containsExactlyInAnyOrder(firstId, secondId);
+        assertThat(firstId).isNotBlank().isNotEqualTo(secondId);
+        assertThat(secondId).isNotBlank();
+        assertThat(beforeIds).doesNotContain(firstId, secondId);
+        java.time.OffsetDateTime.parse(com.jayway.jsonpath.JsonPath.read(after, "$.attempts[0].failedAt"));
+        java.time.OffsetDateTime.parse(com.jayway.jsonpath.JsonPath.read(after, "$.attempts[1].failedAt"));
+        assertThat(after).doesNotContain(csv, "SYN-PRIVATE-ROW", filename);
     }
 
     private MockMultipartFile file(String csv) {

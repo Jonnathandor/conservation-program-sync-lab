@@ -87,9 +87,17 @@ A new source ID is created. An existing ID updates only when the incoming timest
 
 Unsupported statuses, malformed decimals, and malformed timestamps are quarantined with a reason while valid rows continue. One upload is a single transaction: an unexpected database/runtime error rolls back its canonical and quarantine writes. Parsing happens before this transaction. This is row rejection for the explicitly handled cases, not a guarantee that every invalid input can be imported partially.
 
+## Failed header attempts
+
+When the database is available, an authenticated, application-handled invalid-header upload returns the documented HTTP 400 response and records a separate FAILED attempt with a generated ID, failure time, INVALID_CSV_HEADERS and fixed correction guidance. It writes no canonical or quarantine rows and creates no completed receipt. The failed ID is not a completed retryOf target. The attempt stores no CSV content, raw values or filename.
+
+`GET /api/imports/failed-attempts?offset=0` requires the demo role and returns `{"attempts":[...],"hasMore":boolean}`. Each attempt has `id`, `status`, `failedAt`, `errorCode` and `guidance`. It returns up to 20 entries, newest by failure time then ID descending. Use nonnegative offsets (20, 40, ...); concurrent uploads can shift pages.
+
+The UI shows failed attempts separately from completed history, with refresh and pagination. Attempts survive refresh and a new sign-in while the database persists. This scope does not promise capture for unauthenticated requests, requests rejected before the controller, or failures while the database is unavailable.
+
 ## Completed import receipts
 
-Every completed CSV upload now saves an independent receipt in the same transaction as its canonical/quarantine writes. A completion may include rejected rows: the receipt records the returned counters, not a claim that all rows were valid. Reuploading creates a new receipt while canonical record idempotency stays unchanged. Invalid headers or an unexpected database failure leave no receipt. Failed attempts, crash recovery and retries are not recorded by this slice.
+Every completed CSV upload now saves an independent receipt in the same transaction as its canonical/quarantine writes. A completion may include rejected rows: the receipt records the returned counters, not a claim that all rows were valid. Reuploading creates a new receipt while canonical record idempotency stays unchanged. Invalid headers or an unexpected database failure leave no receipt. Authenticated, application-handled invalid-header failures are recorded separately from completed receipts and cannot be used as completed retry targets. Crash recovery is not promised.
 
 The POST response remains HTTP 201 with exactly the existing five-counter JSON body. Its additive `Location` header identifies the saved receipt at `/api/imports/{id}`. The signed-in React UI follows that link automatically. API clients must supply an authenticated session cookie and valid CSRF header for writes; unauthenticated curl examples from earlier lab versions no longer work.
 

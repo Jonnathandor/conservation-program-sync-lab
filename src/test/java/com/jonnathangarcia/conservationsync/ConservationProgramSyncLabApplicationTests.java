@@ -8,8 +8,8 @@ import org.springframework.context.annotation.Import;
 @SpringBootTest(properties = "meadowline.demo.password=synthetic-test-password")
 class ConservationProgramSyncLabApplicationTests {
 
-	@Test
-	void contextLoads() {
-	}
+    @Test
+    void contextLoads() {
+    }
 
 }

@@ -30,8 +30,10 @@ class ImportRetryAcceptanceTest {
     private static final String HEADERS = "source_id,region_code,status,area_hectares,source_updated_at\n";
     private static final String TIMESTAMP = "2026-08-05T14:00:00Z";
 
-    @Autowired MockMvc mvc;
-    @Autowired JdbcTemplate jdbc;
+    @Autowired
+    MockMvc mvc;
+    @Autowired
+    JdbcTemplate jdbc;
 
     @Test
     void recordsAnExplicitRetryInBothDirectionsWithoutChangingTheOriginalReceipt() throws Exception {
@@ -154,6 +156,31 @@ class ImportRetryAcceptanceTest {
         mvc.perform(get(parent + "/rejections"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.rows.length()").value(1));
+    }
+
+    @Test
+    void failedAttemptIdIsNotACompletedRetryTarget() throws Exception {
+        var beforeIds = new java.util.HashSet<>(jdbc.queryForList("SELECT id FROM import_failed_attempt", UUID.class));
+        mvc.perform(request("bad_header\nSYNTHETIC_ONLY\n")).andExpect(status().isBadRequest());
+        var afterIds = new java.util.HashSet<>(jdbc.queryForList("SELECT id FROM import_failed_attempt", UUID.class));
+        afterIds.removeAll(beforeIds);
+        assertThat(afterIds).hasSize(1);
+        String failedId = afterIds.iterator().next().toString();
+
+        long canonicalBefore = jdbc.queryForObject("SELECT COUNT(*) FROM program_record", Long.class);
+        long quarantineBefore = jdbc.queryForObject("SELECT COUNT(*) FROM program_record_quarantine", Long.class);
+        long receiptsBefore = jdbc.queryForObject("SELECT COUNT(*) FROM import_receipt", Long.class);
+        long failuresBefore = jdbc.queryForObject("SELECT COUNT(*) FROM import_failed_attempt", Long.class);
+        String valid = HEADERS + "SYN-FAILED-RETRY,MB,ACTIVE,15," + TIMESTAMP + "\n";
+        mvc.perform(request(valid).param("retryOf", failedId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("IMPORT_RECEIPT_NOT_FOUND"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM program_record", Long.class)).isEqualTo(canonicalBefore);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM program_record_quarantine", Long.class))
+                .isEqualTo(quarantineBefore);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_receipt", Long.class)).isEqualTo(receiptsBefore);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM import_failed_attempt", Long.class))
+                .isEqualTo(failuresBefore);
     }
 
     private String upload(String csv) throws Exception {
