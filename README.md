@@ -97,9 +97,25 @@ The UI shows failed attempts separately from completed history, with refresh and
 
 ## Completed import receipts
 
-Every completed CSV upload now saves an independent receipt in the same transaction as its canonical/quarantine writes. A completion may include rejected rows: the receipt records the returned counters, not a claim that all rows were valid. Reuploading creates a new receipt while canonical record idempotency stays unchanged. Invalid headers or an unexpected database failure leave no receipt. Authenticated, application-handled invalid-header failures are recorded separately from completed receipts and cannot be used as completed retry targets. Crash recovery is not promised.
+A newly completed CSV upload saves a receipt in the same transaction as its canonical and quarantine writes. A completion may include rejected rows: the receipt records the returned counters, not a claim that all rows were valid. Without `attemptId`, reuploading creates a new receipt while canonical record idempotency stays unchanged. Invalid headers or a failure before commit leave no completed receipt. Authenticated, application-handled invalid-header failures are recorded separately from completed receipts and cannot be used as completed retry targets. Recovery for interrupted uploads or lost responses uses the optional `attemptId` described below.
 
-The POST response remains HTTP 201 with exactly the existing five-counter JSON body. Its additive `Location` header identifies the saved receipt at `/api/imports/{id}`. The signed-in React UI follows that link automatically. API clients must supply an authenticated session cookie and valid CSRF header for writes; unauthenticated curl examples from earlier lab versions no longer work.
+The multipart upload accepts an optional UUID `attemptId` request parameter. Generate a new ID for each logical upload and retain it with the exact CSV bytes and `retryOf` value (or absence) until the outcome is known. A matching replay of a completed attempt returns HTTP 201 with the original `Location` and five-counter body without re-importing. Reusing the ID with different bytes or `retryOf` returns HTTP 409 `ATTEMPT_CONFLICT`; a live claim may return HTTP 409 `ATTEMPT_IN_PROGRESS`. Retry the same ID and input later.
+
+If an upload no longer owns a live claim when the import transaction begins, it returns HTTP 409 `ATTEMPT_CLAIM_LOST`. Retry with the same `attemptId`, exact CSV bytes, and the same `retryOf` value (or absence). A matching newer claim may still return `ATTEMPT_IN_PROGRESS`; if it has completed, the retry replays its receipt.
+
+The durable attempt states are `RUNNING`, `STALLED`, and `SUCCEEDED`. A new reservation starts `RUNNING`; a successful fenced release after a caught failure changes it to `STALLED`. A matching retry can reclaim `STALLED` or an expired `RUNNING` attempt as `RUNNING` with a new claim token and incremented generation. A crash or unsuccessful release can leave an attempt `RUNNING` until its lease expires and a matching retry reclaims it. A claim that completes commits `SUCCEEDED` with its receipt. Once reclaimed, the older claimant cannot complete or release the newer claim.
+
+Authenticated `GET /api/imports/attempts/{id}` returns HTTP 200 with `state`, `reclaimable`, and `receiptUri` (null unless the attempt has succeeded); an unknown ID returns 404. `reclaimable` is true for `STALLED` or expired `RUNNING` attempts, using the database clock. The response is a read-only snapshot that can change; it does not reclaim the attempt or expose the claim token or fingerprint. A matching POST with the same `attemptId`, exact CSV bytes, and same `retryOf` remains responsible for reclaim or replay.
+The React UI stores the signed-in username, `attemptId`, `retryOf`, and a SHA-256 digest in this tab's `sessionStorage` before posting; it does not store CSV bytes. After an uncertain response or reload as the same user, it checks status and displays a completed receipt. If the attempt is unknown or reclaimable, reselect the same CSV to retry with the original identity. A live attempt blocks a new upload; use **Check upload status** to check again.
+
+Changed bytes are rejected locally. An attempt conflict keeps recovery blocked; **Forget recovery** removes only the local metadata, not an import, so check history before starting a new upload. A different signed-in user cannot recover or overwrite the pending identity in this tab. Closing the tab or clearing session storage can discard the local recovery identity.
+
+
+Each claim has a five-minute lease. Canonical and quarantine writes, the receipt, and successful attempt state commit in one transaction. If the initial reservation cannot be committed, there is no durable attempt to recover. Recovery cannot proceed while the database is unavailable.
+
+`attemptId` recovers the same upload; `retryOf` instead links a new upload to a completed receipt with rejected rows for correction. Use a new `attemptId` for that new upload and keep its `retryOf` unchanged on replays.
+
+A successful POST response is HTTP 201 with exactly the existing five-counter JSON body. Its additive `Location` header identifies the saved receipt at `/api/imports/{id}`. The signed-in React UI follows that link automatically. API clients must supply an authenticated session cookie and valid CSRF header for writes; unauthenticated curl examples from earlier lab versions no longer work.
 
 `GET /api/imports/{id}` returns HTTP 200 with this shape (values illustrative):
 

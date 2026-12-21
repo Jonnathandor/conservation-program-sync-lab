@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AcceptedRecords } from './AcceptedRecords';
-import { api, SignedOut } from './api';
+import { api, ApiError, SignedOut } from './api';
 
 type Result = {
   received: number;
@@ -16,6 +16,14 @@ type FailedHistory = { attempts: FailedAttempt[]; hasMore: boolean };
 type RetryHistory = { retryOf: Receipt | null; retries: Receipt[]; hasMore: boolean };
 type RejectedRow = { rowNumber: number; field: string; reason: string };
 type RejectionPage = { rows: RejectedRow[]; hasMore: boolean };
+type PendingUpload = { username: string; attemptId: string; retryOf: string | null; digest: string; conflict?: boolean };
+const CONFLICT_MESSAGE = 'This attempt ID is bound to different input. Recovery is blocked; check history before proceeding.';
+const PENDING_UPLOAD_KEY = 'meadowline.pendingUpload';
+async function digestFile(file: File): Promise<string> {
+  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result as ArrayBuffer); reader.onerror = () => reject(reader.error); reader.readAsArrayBuffer(file); });
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 function Counts({ result }: { result: Result }) {
   return (
     <dl className="counts">
@@ -34,6 +42,9 @@ export function App() {
   const [starting, setStarting] = useState(true);
   const [view, setView] = useState<'imports' | 'records'>('imports');
   const [file, setFile] = useState<File | null>(null);
+  const [pendingUpload, setPendingUpload] = useState<PendingUpload | null>(null);
+  const [pendingMessage, setPendingMessage] = useState('');
+  const [pendingReclaimable, setPendingReclaimable] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const [retryTarget, setRetryTarget] = useState<Receipt | null>(null);
   const [retryHistory, setRetryHistory] = useState<RetryHistory | null>(null);
@@ -120,12 +131,46 @@ export function App() {
     }
   }
 
-  useEffect(() => {
+  async function checkPending(pending: PendingUpload) {
+    if (pending.conflict) { setPendingReclaimable(false); setPendingMessage(CONFLICT_MESSAGE); return; }
+    const status = await api<{ state: string; reclaimable: boolean; receiptUri: string | null }>(`/api/imports/attempts/${pending.attemptId}`).catch((error: unknown) => { if (error instanceof ApiError && error.status === 404) return null; throw error; });
+    if (!status) { setPendingReclaimable(true); setPendingMessage('No attempt was found. Reselect the same CSV to retry with the original ID.'); return; }
+    if (status.state === 'SUCCEEDED' && status.receiptUri) {
+    const completed = await api<Receipt>(status.receiptUri);
+    sessionStorage.removeItem(PENDING_UPLOAD_KEY);
+    setPendingUpload(null);
+    setPendingMessage('');
+    resetUpload(null);
+    await showReceipt(completed);
+    await loadHistory(0);
+    return;
+    }
+    setPendingReclaimable(status.reclaimable);
+    setPendingMessage(status.reclaimable ? 'The previous upload can be reclaimed with the same CSV.' : 'The previous upload is still in progress. Check status again later.');
+    }
+
+    useEffect(() => {
     api<{ username: string }>('/api/session')
       .then(async (session) => {
         setUser(session.username);
         await loadHistory(0);
         await loadFailedHistory(0);
+        const stored = sessionStorage.getItem(PENDING_UPLOAD_KEY);
+        if (stored) {
+          const pending = JSON.parse(stored) as PendingUpload;
+          setPendingUpload(pending);
+          if (pending.username === session.username)
+            await checkPending(pending).catch((error: unknown) => {
+              if (error instanceof SignedOut) { failure(error); return; }
+              setPendingMessage(
+                "Could not check the previous upload. Check upload status again later.",
+              );
+            });
+          else
+            setPendingMessage(
+              "A pending upload belongs to another user. Sign in as that user to recover it.",
+            );
+        }
       })
       .catch((error) => {
         if (!(error instanceof SignedOut)) failure(error);
@@ -135,7 +180,7 @@ export function App() {
 
   async function upload(event: FormEvent) {
     event.preventDefault();
-    if (!file || busy) return;
+    if (!file || busy || !user || (pendingUpload && (!pendingReclaimable || pendingUpload.username !== user))) return;
     setBusy(true);
     setError('');
     setReceipt(null);
@@ -147,26 +192,73 @@ export function App() {
         '/api/csrf',
       );
       const body = new FormData();
+      const digest = await digestFile(file);
+      if (pendingUpload && digest !== pendingUpload.digest) { setPendingMessage('Selected CSV does not match the previous upload.'); return; }
+      const pending: PendingUpload = pendingUpload ?? { username: user, attemptId: crypto.randomUUID(), retryOf: retryTarget?.id ?? null, digest };
+      sessionStorage.setItem(PENDING_UPLOAD_KEY, JSON.stringify(pending));
+      setPendingUpload(pending);
+      setPendingReclaimable(false);
+      setPendingMessage('Checking the previous upload status.');
+      body.append('attemptId', pending.attemptId);
       body.append('file', file);
-      if (retryTarget) body.append('retryOf', retryTarget.id);
+      if (pending.retryOf) body.append('retryOf', pending.retryOf);
       // Do not set Content-Type: the browser supplies the multipart boundary.
-      const response = await fetch('/api/imports', {
-        method: 'POST',
-        credentials: 'same-origin',
-        body,
-        headers: { [csrf.headerName]: csrf.token },
-      });
+      let response: Response;
+      try {
+        response = await fetch('/api/imports', {
+          method: 'POST',
+          credentials: 'same-origin',
+          body,
+          headers: { [csrf.headerName]: csrf.token },
+        });
+      } catch {
+        try { await checkPending(pending); } catch (statusError) { if (statusError instanceof SignedOut) failure(statusError); else setPendingMessage('Could not check the previous upload. Check status again later.'); }
+        return;
+      }
       if (response.status === 401)
         throw new SignedOut('Your session ended. Please sign in again.');
       if (!response.ok) {
         const data = response.headers
-          .get('content-type')
-          ?.includes('application/json')
+          .get("content-type")
+          ?.includes("application/json")
           ? await response.json()
           : null;
-          if (data?.code === 'INVALID_CSV_HEADERS') void loadFailedHistory(0);
+        if (data?.code === "ATTEMPT_CONFLICT") {
+          const conflicted = { ...pending, conflict: true };
+          sessionStorage.setItem(
+            PENDING_UPLOAD_KEY,
+            JSON.stringify(conflicted),
+          );
+          setPendingUpload(conflicted);
+          setPendingReclaimable(false);
+          setPendingMessage(CONFLICT_MESSAGE);
+          return;
+        }
+        if (
+          data?.code === "ATTEMPT_IN_PROGRESS" ||
+          data?.code === "ATTEMPT_CLAIM_LOST"
+        ) {
+          await checkPending(pending).catch((statusError: unknown) =>
+            statusError instanceof SignedOut
+              ? failure(statusError)
+              : setPendingMessage(
+                  "Could not check the previous upload. Check status again later.",
+                ),
+          );
+          return;
+        }
+        if (data?.code !== "INVALID_CSV_HEADERS")
+          setPendingMessage(
+            "Upload outcome is unresolved. Check upload status.",
+          );
+        if (data?.code === "INVALID_CSV_HEADERS") {
+          sessionStorage.removeItem(PENDING_UPLOAD_KEY);
+          setPendingUpload(null);
+          setPendingMessage("");
+          void loadFailedHistory(0);
+        }
         throw new Error(
-          data?.message || 'Upload failed. Refresh the page and try again.',
+          data?.message || "Upload failed. Refresh the page and try again.",
         );
       }
       // An accepted POST should not leave the file or retry target armed.
@@ -177,6 +269,9 @@ export function App() {
           'Upload completed but its receipt link is missing. Refresh history.',
         );
       const completed = await api<Receipt>(location);
+      sessionStorage.removeItem(PENDING_UPLOAD_KEY);
+      setPendingUpload(null);
+      setPendingMessage('');
       await showReceipt(completed);
       await loadHistory(0);
     } catch (error) {
@@ -357,10 +452,47 @@ export function App() {
                 disabled={busy}
                 onChange={(event) => setFile(event.target.files?.[0] || null)}
               />
-              <button disabled={!file || busy || loadingHistory} type="submit">
-                {busy ? 'Working…' : 'Upload CSV'}
+              <button disabled={!file || busy || loadingHistory || (!!pendingUpload && (!pendingReclaimable || pendingUpload.username !== user))} type="submit">
+                {busy ? 'Working…' : pendingUpload && pendingReclaimable ? 'Retry upload' : 'Upload CSV'}
               </button>
             </form>
+            {pendingUpload && <p role="status">{pendingMessage}</p>}
+            {pendingUpload && (
+              <button
+              type="button"
+              disabled={busy || pendingUpload.username !== user || pendingUpload.conflict}
+              onClick={() => {
+                setBusy(true);
+                void checkPending(pendingUpload)
+                  .catch((error: unknown) => {
+                    if (error instanceof SignedOut) failure(error);
+                    else setPendingMessage("Could not check the previous upload. Check status again later.");
+                  })
+                  .finally(() => setBusy(false));
+              }}
+                            >
+                Check upload status
+                </button>
+            )}
+            {pendingUpload?.conflict && pendingUpload.username === user && (
+              <div>
+                <p>Forgetting recovery only removes local recovery information. It does not undo any import. Check history before starting a new upload; it may duplicate an import.</p>
+                <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  sessionStorage.removeItem(PENDING_UPLOAD_KEY);
+                  setPendingUpload(null);
+                  setPendingReclaimable(false);
+                  setPendingMessage('');
+                  setFile(null);
+                  if (fileInput.current) fileInput.current.value = '';
+                }}
+                >
+                  Forget recovery
+                  </button>
+                  </div>
+            )}
             {busy && <p role="status">Working on your request…</p>}
           </section>
           {receipt && (
