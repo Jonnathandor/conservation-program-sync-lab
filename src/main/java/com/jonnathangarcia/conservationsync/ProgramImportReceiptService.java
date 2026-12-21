@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -15,10 +16,12 @@ import org.springframework.transaction.annotation.Transactional;
 public class ProgramImportReceiptService {
     private final ProgramImportService importService;
     private final JdbcTemplate jdbcTemplate;
+    private final ProgramImportAttemptService attemptService;
 
-    public ProgramImportReceiptService(ProgramImportService importService, JdbcTemplate jdbcTemplate) {
+    public ProgramImportReceiptService(ProgramImportService importService, JdbcTemplate jdbcTemplate, ProgramImportAttemptService attemptService) {
         this.importService = importService;
         this.jdbcTemplate = jdbcTemplate;
+        this.attemptService = attemptService;
     }
 
     @Transactional
@@ -126,4 +129,26 @@ public class ProgramImportReceiptService {
                 new ImportResult(row.getInt("received"), row.getInt("created"),
                         row.getInt("updated"), row.getInt("unchanged"), row.getInt("rejected")));
     }
+
+    // The claim lock, import writes, receipt, and completion share one transaction.
+    @Transactional
+    public ImportReceipt importAndRecordClaimed(List<ProgramCsvRow> rows, UUID retryOf, UUID attemptId,
+            String fingerprint, UUID claimToken, long claimGeneration) {
+        attemptService.lockClaim(attemptId, claimToken, claimGeneration);
+        var context = jdbcTemplate.queryForMap(
+                "SELECT input_fingerprint, retry_of_receipt_id FROM import_attempt WHERE id = ?", attemptId);
+        if (!Objects.equals(fingerprint, context.get("input_fingerprint"))
+                || !Objects.equals(retryOf, context.get("retry_of_receipt_id"))) {
+            throw new IllegalStateException("Import attempt context does not match");
+        }
+        var receipt = importAndRecord(rows, retryOf);
+        int updated = jdbcTemplate.update(
+                "UPDATE import_attempt SET state = 'SUCCEEDED', receipt_id = ?, updated_at = clock_timestamp() WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND claim_generation = ?",
+                receipt.id(), attemptId, claimToken, claimGeneration);
+        if (updated != 1) {
+            throw new IllegalStateException("Import attempt claim is no longer valid");
+        }
+        return receipt;
+    }
+
 }

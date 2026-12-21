@@ -1,3 +1,4 @@
+export class ApiError extends Error { constructor(readonly status: number, message: string) { super(message); } }
 export class SignedOut extends Error {}
 
 export async function api<T>(url: string, options?: RequestInit): Promise<T> {
@@ -14,7 +15,7 @@ export async function api<T>(url: string, options?: RequestInit): Promise<T> {
       ?.includes('application/json')
       ? await response.json()
       : null;
-    throw new Error(body?.message || 'The request failed. Please try again.');
+    throw new ApiError(response.status, body?.message || 'The request failed. Please try again.');
   }
   return response.json();
 }

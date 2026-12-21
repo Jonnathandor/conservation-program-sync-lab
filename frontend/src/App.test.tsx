@@ -20,7 +20,7 @@ function json(body: unknown, status = 200, headers = {}) {
     headers: { 'content-type': 'application/json', ...headers },
   });
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear(); });
 test('anonymous user sees a real server login link', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({}, 401)));
   render(<App />);
@@ -344,4 +344,335 @@ test('shows failed attempts after remount', async () => {
   expect(section).toHaveTextContent(new Date(attempt.failedAt).toLocaleString());
   expect(section).toHaveTextContent(attempt.errorCode);
   expect(section).toHaveTextContent(attempt.guidance);
+});
+
+test('recovers a committed upload after its response is lost', async () => {
+  let attemptId = '';
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
+    if (url === '/api/imports' && init?.method === 'POST') {
+      attemptId = String((init.body as FormData).get('attemptId') ?? '');
+      throw new TypeError('Lost response');
+    }
+    if (attemptId && url === `/api/imports/attempts/${attemptId}`) return json({ state: 'SUCCEEDED', reclaimable: false, receiptUri: `/api/imports/${receipt.id}` });
+    if (url === `/api/imports/${receipt.id}`) return json(receipt);
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
+    if (url.endsWith('/rejections?afterRow=0')) return json({ rows: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  await screen.findByText('Signed in as demo');
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh history' })).toBeEnabled());
+  const user = userEvent.setup();
+  await user.upload(screen.getByLabelText('CSV file'), new File(['synthetic'], 'demo.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Upload CSV' }));
+  await waitFor(() => expect(attemptId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i));
+  expect(await screen.findByRole('heading', { name: 'Completed import' })).toBeInTheDocument();
+  expect(screen.getByText(receipt.id)).toBeInTheDocument();
+  expect(fetchMock.mock.calls.some(([url]) => url === `/api/imports/attempts/${attemptId}`)).toBe(true);
+  expect(fetchMock.mock.calls.some(([url]) => url === `/api/imports/${receipt.id}`)).toBe(true);
+  expect(fetchMock.mock.calls.filter(([url, init]) => url === '/api/imports' && init?.method === 'POST')).toHaveLength(1);
+});
+
+test('recovers a completed pending upload on reload', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: null, digest: 'digest' }));
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url === `/api/imports/attempts/${attemptId}`) return json({ state: 'SUCCEEDED', reclaimable: false, receiptUri: `/api/imports/${receipt.id}` });
+    if (url === `/api/imports/${receipt.id}`) return json(receipt);
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
+    if (url.endsWith('/rejections?afterRow=0')) return json({ rows: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Completed import' })).toBeInTheDocument();
+  expect(screen.getByText(receipt.id)).toBeInTheDocument();
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).toBeNull();
+  expect(fetchMock.mock.calls.filter(([url, init]) => url === '/api/imports' && init?.method === 'POST')).toHaveLength(0);
+});
+
+test('keeps metadata for an unresolved upload before POST', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  vi.stubGlobal('crypto', { randomUUID: () => attemptId, subtle: { digest: async () => new Uint8Array(32).buffer } });
+  let saved: string | null = null;
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
+    if (url === '/api/imports' && init?.method === 'POST') { saved = sessionStorage.getItem('meadowline.pendingUpload'); throw new TypeError('Lost response'); }
+    if (url === `/api/imports/attempts/${attemptId}`) return json({ state: 'RUNNING', reclaimable: false, receiptUri: null });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  await screen.findByText('Signed in as demo');
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh history' })).toBeEnabled());
+  const user = userEvent.setup();
+  await user.upload(screen.getByLabelText('CSV file'), new File(['private csv bytes'], 'demo.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Upload CSV' }));
+  await waitFor(() => expect(saved).not.toBeNull());
+  expect(JSON.parse(saved!)).toMatchObject({ username: 'demo', attemptId, retryOf: null, digest: '0'.repeat(64) });
+  expect(saved).not.toContain('private csv bytes');
+  expect(await screen.findByText(/still in progress/i)).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Upload CSV' })).toBeDisabled();
+});
+
+test('reclaims only matching bytes with the original identity', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  const digest = vi.fn().mockResolvedValueOnce(new Uint8Array(32).fill(1).buffer).mockResolvedValueOnce(new Uint8Array(32).buffer);
+  vi.stubGlobal('crypto', { subtle: { digest } });
+  sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: 'parent', digest: '0'.repeat(64) }));
+  let posted: FormData | null = null;
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === `/api/imports/attempts/${attemptId}`) return json({ state: 'STALLED', reclaimable: true, receiptUri: null });
+    if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
+    if (url === '/api/imports' && init?.method === 'POST') { posted = init.body as FormData; return json(result, 201, { Location: `/api/imports/${receipt.id}` }); }
+    if (url === `/api/imports/${receipt.id}`) return json(receipt);
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
+    if (url.endsWith('/rejections?afterRow=0')) return json({ rows: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  expect(await screen.findByText(/can be reclaimed/i)).toBeInTheDocument();
+  const user = userEvent.setup();
+  await user.upload(screen.getByLabelText('CSV file'), new File(['changed'], 'changed.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Retry upload' }));
+  expect(await screen.findByText(/does not match/i)).toBeInTheDocument();
+  expect(posted).toBeNull();
+  await user.upload(screen.getByLabelText('CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Retry upload' }));
+  expect(await screen.findByRole('heading', { name: 'Completed import' })).toBeInTheDocument();
+  expect(posted!.get('attemptId')).toBe(attemptId);
+  expect(posted!.get('retryOf')).toBe('parent');
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).toBeNull();
+});
+
+test('retries an unknown attempt with its original identity', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  vi.stubGlobal('crypto', { subtle: { digest: vi.fn().mockResolvedValue(new Uint8Array(32).buffer) } });
+  sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: 'parent', digest: '0'.repeat(64) }));
+  let posted: FormData | null = null;
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === `/api/imports/attempts/${attemptId}`) return json({ message: 'Not found' }, 404);
+    if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
+    if (url === '/api/imports' && init?.method === 'POST') { posted = init.body as FormData; return json(result, 201, { Location: `/api/imports/${receipt.id}` }); }
+    if (url === `/api/imports/${receipt.id}`) return json(receipt);
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
+    if (url.endsWith('/rejections?afterRow=0')) return json({ rows: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  expect(await screen.findByText(/no attempt was found/i)).toBeInTheDocument();
+  expect(posted).toBeNull();
+  const user = userEvent.setup();
+  await user.upload(screen.getByLabelText('CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Retry upload' }));
+  expect(await screen.findByRole('heading', { name: 'Completed import' })).toBeInTheDocument();
+  expect(posted!.get('attemptId')).toBe(attemptId);
+  expect(posted!.get('retryOf')).toBe('parent');
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).toBeNull();
+});
+test('keeps an attempt conflict unresolved across reload', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  vi.stubGlobal('crypto', { subtle: { digest: vi.fn().mockResolvedValue(new Uint8Array(32).buffer) } });
+  sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: null, digest: '0'.repeat(64) }));
+  let posts = 0;
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === `/api/imports/attempts/${attemptId}`) return posts ? json({ state: 'SUCCEEDED', reclaimable: false, receiptUri: `/api/imports/${receipt.id}` }) : json({ state: 'STALLED', reclaimable: true, receiptUri: null });
+    if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
+    if (url === '/api/imports' && init?.method === 'POST') { posts++; return json({ code: 'ATTEMPT_CONFLICT', message: 'Attempt ID is bound to different input.' }, 409); }
+    if (url === `/api/imports/${receipt.id}`) return json(receipt);
+    if (url.endsWith('/retries?offset=0')) return json({ retryOf: null, retries: [], hasMore: false });
+    if (url.endsWith('/rejections?afterRow=0')) return json({ rows: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const { unmount } = render(<App />);
+  expect(await screen.findByText(/can be reclaimed/i)).toBeInTheDocument();
+  const user = userEvent.setup();
+  await user.upload(screen.getByLabelText('CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Retry upload' }));
+  expect(await screen.findByText(/different input/i)).toBeInTheDocument();
+  unmount();
+  render(<App />);
+  expect(await screen.findByText(/different input/i)).toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: 'Completed import' })).not.toBeInTheDocument();
+  expect(fetchMock.mock.calls.filter(([url]) => url === `/api/imports/attempts/${attemptId}`)).toHaveLength(1);
+  expect(posts).toBe(1);
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).not.toBeNull();
+  expect(screen.getByRole('button', { name: 'Check upload status' })).toBeDisabled();
+  expect(screen.getByText(/does not undo any import/i)).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Forget recovery' }));
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Upload CSV' })).toBeDisabled();
+});
+test("keeps pending identity when status fails on reload", async () => {
+  const attemptId = "123e4567-e89b-42d3-a456-426614174000";
+  sessionStorage.setItem(
+    "meadowline.pendingUpload",
+    JSON.stringify({
+      username: "demo",
+      attemptId,
+      retryOf: null,
+      digest: "digest",
+    }),
+  );
+  const fetchMock = vi
+    .fn()
+    .mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/session") return json({ username: "demo" });
+      if (url === `/api/imports/attempts/${attemptId}`)
+        return json({ message: "Unavailable" }, 503);
+      if (url.startsWith("/api/imports/failed-attempts"))
+        return json({ attempts: [], hasMore: false });
+      return json({ receipts: [], hasMore: false });
+    });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  expect(
+    await screen.findByText(/could not check the previous upload/i),
+  ).toBeInTheDocument();
+  const user = userEvent.setup();
+  await user.upload(
+    screen.getByLabelText("CSV file"),
+    new File(["same"], "same.csv", { type: "text/csv" }),
+  );
+  expect(screen.getByRole("button", { name: "Upload CSV" })).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Check upload status" }),
+  ).toBeEnabled();
+  expect(sessionStorage.getItem("meadowline.pendingUpload")).not.toBeNull();
+  expect(
+    fetchMock.mock.calls.filter(
+      ([url, init]) => url === "/api/imports" && init?.method === "POST",
+    ),
+  ).toHaveLength(0);
+});
+
+test('checks status after an in-progress response', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  vi.stubGlobal('crypto', { randomUUID: () => attemptId, subtle: { digest: vi.fn().mockResolvedValue(new Uint8Array(32).buffer) } });
+  const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+  if (url === '/api/session') return json({ username: 'demo' });
+  if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+  if (url === '/api/csrf') return json({ headerName: 'X-CSRF-TOKEN', token: 'test-token' });
+  if (url === '/api/imports' && init?.method === 'POST') return json({ code: 'ATTEMPT_IN_PROGRESS', message: 'Upload is in progress.' }, 409);
+  if (url === `/api/imports/attempts/${attemptId}`) return json({ state: 'RUNNING', reclaimable: false, receiptUri: null });
+  return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  const user = userEvent.setup();
+  await user.upload(await screen.findByLabelText('CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }));
+  await user.click(screen.getByRole('button', { name: 'Upload CSV' }));
+  expect(await screen.findByText(/still in progress/i)).toBeInTheDocument();
+  expect(fetchMock.mock.calls.filter(([url]) => url === `/api/imports/attempts/${attemptId}`)).toHaveLength(1);
+  expect(fetchMock.mock.calls.filter(([url, init]) => url === '/api/imports' && init?.method === 'POST')).toHaveLength(1);
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).not.toBeNull();
+  expect(screen.getByRole('button', { name: 'Upload CSV' })).toBeDisabled();
+});
+
+test('offers sign in when a manual status check expires the session', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  let checks = 0;
+  sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: null, digest: 'digest' }));
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+  if (url === '/api/session') return json({ username: 'demo' });
+  if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+  if (url === `/api/imports/attempts/${attemptId}`) return checks++ === 0 ? json({ state: 'RUNNING', reclaimable: false, receiptUri: null }) : json({}, 401);
+  return json({ receipts: [receipt], hasMore: false });
+  }));
+  render(<App />);
+  await screen.findByText(/still in progress/i);
+  await userEvent.click(screen.getByRole('button', { name: 'Check upload status' }));
+  expect(await screen.findByRole('link', { name: 'Sign in' })).toBeInTheDocument();
+  expect(screen.queryByText('fixture-receipt')).not.toBeInTheDocument();
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).not.toBeNull();
+});
+
+test('does not recover or overwrite another user’s pending upload', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  const stored = JSON.stringify({ username: 'other', attemptId, retryOf: null, digest: 'digest' });
+  sessionStorage.setItem('meadowline.pendingUpload', stored);
+  const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    return json({ receipts: [], hasMore: false });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  render(<App />);
+  expect(await screen.findByText(/belongs to another user/i)).toBeInTheDocument();
+  await userEvent.upload(screen.getByLabelText('CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }));
+  expect(screen.getByRole('button', { name: 'Upload CSV' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Check upload status' })).toBeDisabled();
+  expect(fetchMock.mock.calls.filter(([url]) => url === `/api/imports/attempts/${attemptId}`)).toHaveLength(0);
+  expect(fetchMock.mock.calls.filter(([url, init]) => url === '/api/imports' && init?.method === 'POST')).toHaveLength(0);
+  expect(sessionStorage.getItem('meadowline.pendingUpload')).toBe(stored);
+  });
+
+  test('offers sign in when startup status check expires the session', async () => {
+    const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+    const stored = JSON.stringify({ username: 'demo', attemptId, retryOf: null, digest: 'digest' });
+    sessionStorage.setItem('meadowline.pendingUpload', stored);
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === `/api/imports/attempts/${attemptId}`) return json({}, 401);
+    return json({ receipts: [receipt], hasMore: false });
+    }));
+    render(<App />);
+    expect(await screen.findByRole('link', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.queryByText('fixture-receipt')).not.toBeInTheDocument();
+    expect(sessionStorage.getItem('meadowline.pendingUpload')).toBe(stored);
+  });
+
+  test('blocks retry while a manual status check is pending', async () => {
+    const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+    let checks = 0;
+    sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: null, digest: 'digest' }));
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === `/api/imports/attempts/${attemptId}`) {
+    if (checks++ === 0) return json({}, 404);
+    return new Promise<Response>(() => {});
+    }
+    return json({ receipts: [], hasMore: false });
+  }));
+  render(<App />);
+  await screen.findByText(/No attempt was found/i);
+  await userEvent.upload(screen.getByLabelText('CSV file'), new File(['original'], 'original.csv', { type: 'text/csv' }));
+  const retry = screen.getByRole('button', { name: 'Retry upload' });
+  expect(retry).toBeEnabled();
+  await userEvent.click(screen.getByRole('button', { name: 'Check upload status' }));
+  expect(screen.getByRole('button', { name: 'Check upload status' })).toBeDisabled();
+  expect(retry).toBeDisabled();
+  });
+test('blocks overlapping startup status checks', async () => {
+  const attemptId = '123e4567-e89b-42d3-a456-426614174000';
+  let checked = false;
+  sessionStorage.setItem('meadowline.pendingUpload', JSON.stringify({ username: 'demo', attemptId, retryOf: null, digest: 'digest' }));
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => {
+    if (url === '/api/session') return json({ username: 'demo' });
+    if (url.startsWith('/api/imports/failed-attempts')) return json({ attempts: [], hasMore: false });
+    if (url === `/api/imports/attempts/${attemptId}`) { checked = true; return new Promise<Response>(() => {}); }
+    return json({ receipts: [], hasMore: false });
+  }));
+  render(<App />);
+  await waitFor(() => expect(checked).toBe(true));
+  expect(screen.queryByRole('button', { name: 'Check upload status' })).not.toBeInTheDocument();
 });
